@@ -21,7 +21,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -41,7 +41,7 @@ fun ExplainabilityScreen(
     contentPadding: PaddingValues,
 ) {
     val snap = state.snapshot ?: return
-    var showRocCurve by remember { mutableStateOf(true) }
+    var showRocCurve by rememberSaveable { mutableStateOf(true) }
 
     LazyColumn(
         modifier = Modifier
@@ -55,6 +55,29 @@ fun ExplainabilityScreen(
         ),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        // 0. Model Provenance & Validation Card
+        item {
+            val meta = snap.modelMetadata
+            SectionCard(
+                title = "Active Scoring Engine",
+                subtitle = meta.modelVersion,
+            ) {
+                Text(
+                    text = meta.sourceLabel,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                )
+                if (meta.isTrainedWeights && meta.holdoutHybridRocAuc > 0.0) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Stratified 80/20 split: ${Formatters.formatCount(meta.trainedOnRows)} train / ${Formatters.formatCount(meta.validatedOnRows)} holdout • Holdout Hybrid ROC-AUC ${Formatters.formatDecimal(meta.holdoutHybridRocAuc, 4)} vs Baseline ${Formatters.formatDecimal(meta.holdoutBaselineRocAuc, 4)}.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
         // 1. Global SHAP Churn Triggers
         item {
             SectionCard(
@@ -75,11 +98,11 @@ fun ExplainabilityScreen(
             }
         }
 
-        // 3. Model Ablation (Baseline Tabular ResNet vs Hybrid Seq+Attn+ResNet)
+        // 3. Model Ablation
         item {
             SectionCard(
                 title = "Model Ablation & Calibration",
-                subtitle = "Conv1D + BiGRU + Self-Attention + Tabular ResNet vs. Baseline ResNet",
+                subtitle = "${snap.ablationHybrid.modelName} vs. ${snap.ablationBaseline.modelName}",
                 trailing = {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(
@@ -123,8 +146,8 @@ private fun AblationMetricsTable(
         Column(modifier = Modifier.padding(12.dp)) {
             Row(modifier = Modifier.fillMaxWidth()) {
                 Text("Metric", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1.2f))
-                Text("ResNet Base", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                Text("Hybrid Net", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = ExecutiveColors.IndigoBright, modifier = Modifier.weight(1f))
+                Text("Baseline", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text("Hybrid", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = ExecutiveColors.IndigoBright, modifier = Modifier.weight(1f))
             }
             HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
             MetricRow("ROC-AUC", Formatters.formatDecimal(baseline.rocAuc, 4), Formatters.formatDecimal(hybrid.rocAuc, 4), higherIsBetter = true)

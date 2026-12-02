@@ -1,7 +1,12 @@
 package com.example.mbaanalysis.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,7 +25,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,10 +59,12 @@ import com.example.mbaanalysis.model.ShapFeatureImpact
 import com.example.mbaanalysis.model.TemporalHeatmapData
 import com.example.mbaanalysis.ui.theme.ExecutiveColors
 import com.example.mbaanalysis.ui.theme.accentColor
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 @Composable
 fun PrioritizationMatrixChart(
@@ -71,6 +80,18 @@ fun PrioritizationMatrixChart(
         max(clvCutoff * 2.2, (points.maxOfOrNull { it.predictedClv12m } ?: 100.0) * 1.05)
     }
     var inspectedPoint by remember(points) { mutableStateOf<CustomerRecord?>(null) }
+
+    val entrance = remember(points) { Animatable(0f) }
+    LaunchedEffect(points) {
+        entrance.snapTo(0f)
+        entrance.animateTo(1f, animationSpec = tween(durationMillis = 550, easing = FastOutSlowInEasing))
+    }
+
+    val dimmedAlpha by animateFloatAsState(
+        targetValue = if (selectedQuadrant != null) 0.13f else 0.75f,
+        animationSpec = tween(260),
+        label = "quadrantDimAlpha",
+    )
 
     val gridColor = MaterialTheme.colorScheme.outlineVariant
     val crosshairColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
@@ -102,42 +123,37 @@ fun PrioritizationMatrixChart(
                                     best = p
                                 }
                             }
-                            if (best != null && bestDist < 54f) {
-                                inspectedPoint = best
-                            } else {
-                                inspectedPoint = null
-                            }
+                            inspectedPoint = if (best != null && bestDist < 54f) best else null
                         }
                     },
             ) {
                 val w = size.width
                 val h = size.height
+                val anim = entrance.value
                 val cutX = (riskCutoff.toFloat().coerceIn(0.05f, 0.95f)) * w
                 val cutY = (1f - (clvCutoff / maxClv).toFloat().coerceIn(0.05f, 0.95f)) * h
 
-                // Subtle quadrant background tints
                 drawRect(
-                    color = ExecutiveColors.Emerald.copy(alpha = 0.05f),
+                    color = ExecutiveColors.Emerald.copy(alpha = if (selectedQuadrant == ChurnQuadrant.HIGH_CLV_LOW_RISK) 0.14f else 0.05f),
                     topLeft = Offset(0f, 0f),
                     size = Size(cutX, cutY),
                 )
                 drawRect(
-                    color = ExecutiveColors.Crimson.copy(alpha = 0.08f),
+                    color = ExecutiveColors.Crimson.copy(alpha = if (selectedQuadrant == ChurnQuadrant.HIGH_CLV_HIGH_RISK) 0.18f else 0.08f),
                     topLeft = Offset(cutX, 0f),
                     size = Size(w - cutX, cutY),
                 )
                 drawRect(
-                    color = ExecutiveColors.Slate.copy(alpha = 0.04f),
+                    color = ExecutiveColors.Slate.copy(alpha = if (selectedQuadrant == ChurnQuadrant.LOW_CLV_LOW_RISK) 0.12f else 0.04f),
                     topLeft = Offset(0f, cutY),
                     size = Size(cutX, h - cutY),
                 )
                 drawRect(
-                    color = ExecutiveColors.Amber.copy(alpha = 0.06f),
+                    color = ExecutiveColors.Amber.copy(alpha = if (selectedQuadrant == ChurnQuadrant.LOW_CLV_HIGH_RISK) 0.15f else 0.06f),
                     topLeft = Offset(cutX, cutY),
                     size = Size(w - cutX, h - cutY),
                 )
 
-                // Subtle grid lines
                 for (i in 1..3) {
                     val gx = w * (i / 4f)
                     val gy = h * (i / 4f)
@@ -145,15 +161,18 @@ fun PrioritizationMatrixChart(
                     drawLine(gridColor, Offset(0f, gy), Offset(w, gy), strokeWidth = 1f)
                 }
 
-                // Scatter points
                 for (p in points) {
-                    val x = (p.calibratedChurnProb.toFloat().coerceIn(0f, 1f)) * w
-                    val y = (1f - (p.predictedClv12m / maxClv).toFloat().coerceIn(0f, 1f)) * h
-                    val dimmed = selectedQuadrant != null && p.quadrant != selectedQuadrant
-                    val pointColor = p.quadrant.accentColor().copy(alpha = if (dimmed) 0.14f else 0.72f)
+                    val targetX = (p.calibratedChurnProb.toFloat().coerceIn(0f, 1f)) * w
+                    val targetY = (1f - (p.predictedClv12m / maxClv).toFloat().coerceIn(0f, 1f)) * h
+                    val x = cutX + (targetX - cutX) * anim
+                    val y = cutY + (targetY - cutY) * anim
+                    val isDimmed = selectedQuadrant != null && p.quadrant != selectedQuadrant
+                    val alpha = if (isDimmed) dimmedAlpha else 0.78f
+                    val pointColor = p.quadrant.accentColor().copy(alpha = alpha * anim)
+                    val baseR = if (p == inspectedPoint) 8.5f else if (!isDimmed && selectedQuadrant != null) 5.2f else 4.2f
                     drawCircle(
                         color = pointColor,
-                        radius = if (p == inspectedPoint) 8.5f else 4.2f,
+                        radius = baseR * (0.4f + 0.6f * anim),
                         center = Offset(x, y),
                     )
                     if (p == inspectedPoint) {
@@ -166,7 +185,6 @@ fun PrioritizationMatrixChart(
                     }
                 }
 
-                // Dashed median cutoffs
                 val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
                 drawLine(
                     color = crosshairColor,
@@ -184,7 +202,6 @@ fun PrioritizationMatrixChart(
                 )
             }
 
-            // Corner Quadrant Micro-Labels
             Text(
                 text = "CORE LOYAL",
                 style = MaterialTheme.typography.labelSmall,
@@ -213,13 +230,13 @@ fun PrioritizationMatrixChart(
             )
         }
 
-        if (inspectedPoint != null) {
-            val pt = inspectedPoint!!
+        val currentPt = inspectedPoint
+        if (currentPt != null) {
             Spacer(modifier = Modifier.height(8.dp))
             Surface(
-                onClick = { onSelectCustomer(pt) },
+                onClick = { onSelectCustomer(currentPt) },
                 shape = RoundedCornerShape(12.dp),
-                color = pt.quadrant.accentColor().copy(alpha = 0.10f),
+                color = currentPt.quadrant.accentColor().copy(alpha = 0.10f),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -229,12 +246,12 @@ fun PrioritizationMatrixChart(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "${pt.id} • ${pt.quadrant.shortLabel}",
+                            text = "${currentPt.id} • ${currentPt.quadrant.shortLabel}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                         )
                         Text(
-                            text = "Churn ${Formatters.formatPercent(pt.calibratedChurnProb)} • 12M CLV ${Formatters.formatCurrency(pt.predictedClv12m, currencySymbol)} • Risk ${Formatters.formatCurrency(pt.expectedRevenueAtRisk, currencySymbol)}",
+                            text = "Churn ${Formatters.formatPercent(currentPt.calibratedChurnProb)} • 12M CLV ${Formatters.formatCurrency(currentPt.predictedClv12m, currencySymbol)} • Risk ${Formatters.formatCurrency(currentPt.expectedRevenueAtRisk, currencySymbol)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -242,7 +259,7 @@ fun PrioritizationMatrixChart(
                     Text(
                         text = "Inspect →",
                         style = MaterialTheme.typography.labelMedium,
-                        color = pt.quadrant.accentColor(),
+                        color = currentPt.quadrant.accentColor(),
                     )
                 }
             }
@@ -279,6 +296,12 @@ fun RoiSensitivityChart(
     val gridColor = MaterialTheme.colorScheme.outlineVariant
     val markerColor = MaterialTheme.colorScheme.primary
 
+    val sweep = remember(curve) { Animatable(0f) }
+    LaunchedEffect(curve) {
+        sweep.snapTo(0f)
+        sweep.animateTo(1f, animationSpec = tween(durationMillis = 520, easing = FastOutSlowInEasing))
+    }
+
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -301,11 +324,11 @@ fun RoiSensitivityChart(
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
+                val progress = sweep.value
 
                 fun xForPct(pct: Double): Float = (((pct - 5.0) / 45.0).toFloat().coerceIn(0f, 1f)) * w
                 fun yForVal(v: Double): Float = (1f - ((v - minY) / spanY).toFloat().coerceIn(0f, 1f)) * h
 
-                // Grid & zero line
                 for (i in 0..4) {
                     val gy = h * (i / 4f)
                     drawLine(gridColor, Offset(0f, gy), Offset(w, gy), strokeWidth = 1f)
@@ -320,7 +343,6 @@ fun RoiSensitivityChart(
                     )
                 }
 
-                // Current target vertical dashed line
                 val curX = xForPct(currentTargetPct)
                 drawLine(
                     color = markerColor.copy(alpha = 0.7f),
@@ -330,9 +352,11 @@ fun RoiSensitivityChart(
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f),
                 )
 
+                val visibleCount = max(1, (curve.size * progress).roundToInt().coerceIn(1, curve.size))
                 fun drawCurve(color: Color, strokeWidth: Float, selector: (RoiDepthPoint) -> Double) {
                     val path = Path()
-                    curve.forEachIndexed { idx, pt ->
+                    for (idx in 0 until visibleCount) {
+                        val pt = curve[idx]
                         val x = xForPct(pt.targetPct)
                         val y = yForVal(selector(pt))
                         if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
@@ -342,7 +366,8 @@ fun RoiSensitivityChart(
                         color = color,
                         style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
                     )
-                    curve.forEach { pt ->
+                    for (idx in 0 until visibleCount) {
+                        val pt = curve[idx]
                         drawCircle(
                             color = color,
                             radius = 5f,
@@ -355,13 +380,14 @@ fun RoiSensitivityChart(
                 drawCurve(ExecutiveColors.Amber, 4f) { it.discountCost }
                 drawCurve(ExecutiveColors.IndigoBright, 6f) { it.netRevenueSaved }
 
-                // Highlight optimal peak
-                val opt = curve.minByOrNull { abs(it.targetPct - optimalTargetPct) }
-                if (opt != null) {
-                    val ox = xForPct(opt.targetPct)
-                    val oy = yForVal(opt.netRevenueSaved)
-                    drawCircle(color = ExecutiveColors.Emerald, radius = 9f, center = Offset(ox, oy))
-                    drawCircle(color = Color.White, radius = 4f, center = Offset(ox, oy))
+                if (progress > 0.85f) {
+                    val opt = curve.minByOrNull { abs(it.targetPct - optimalTargetPct) }
+                    if (opt != null) {
+                        val ox = xForPct(opt.targetPct)
+                        val oy = yForVal(opt.netRevenueSaved)
+                        drawCircle(color = ExecutiveColors.Emerald, radius = 9f, center = Offset(ox, oy))
+                        drawCircle(color = Color.White, radius = 4f, center = Offset(ox, oy))
+                    }
                 }
             }
         }
@@ -405,7 +431,12 @@ fun ShapSummaryBarChart(
         drivers.forEach { d ->
             val isRisk = d.meanSignedShap >= 0
             val barColor = if (isRisk) ExecutiveColors.Crimson else ExecutiveColors.Teal
-            val fraction = (d.meanAbsShap / maxAbs).toFloat().coerceIn(0.05f, 1f)
+            val targetFraction = (d.meanAbsShap / maxAbs).toFloat().coerceIn(0.05f, 1f)
+            val animFraction by animateFloatAsState(
+                targetValue = targetFraction,
+                animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+                label = "globalShapBar_${d.feature}",
+            )
             Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -438,7 +469,7 @@ fun ShapSummaryBarChart(
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(fraction)
+                            .fillMaxWidth(animFraction)
                             .height(8.dp)
                             .clip(RoundedCornerShape(99.dp))
                             .background(barColor),
@@ -462,7 +493,12 @@ fun LocalShapForceList(
         drivers.take(6).forEach { d ->
             val isRisk = d.impact >= 0
             val color = if (isRisk) ExecutiveColors.Crimson else ExecutiveColors.Emerald
-            val frac = (abs(d.impact) / maxAbs).toFloat().coerceIn(0.06f, 1f)
+            val targetFrac = (abs(d.impact) / maxAbs).toFloat().coerceIn(0.06f, 1f)
+            val animFrac by animateFloatAsState(
+                targetValue = targetFrac,
+                animationSpec = tween(durationMillis = 380, easing = FastOutSlowInEasing),
+                label = "localShap_${d.feature}",
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -490,7 +526,7 @@ fun LocalShapForceList(
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(frac)
+                            .fillMaxWidth(animFrac)
                             .height(8.dp)
                             .clip(RoundedCornerShape(99.dp))
                             .background(color),
@@ -498,7 +534,7 @@ fun LocalShapForceList(
                 }
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = String.format(java.util.Locale.US, "%+.2f", d.impact),
+                    text = String.format(Locale.US, "%+.2f", d.impact),
                     style = MaterialTheme.typography.labelSmall,
                     color = color,
                     fontWeight = FontWeight.Bold,
@@ -597,8 +633,9 @@ fun TemporalHeatmapChart(
                 )
                 Text(" High |SHAP|", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (selectedCell != null) {
-                val (r, c, v) = selectedCell!!
+            val picked = selectedCell
+            if (picked != null) {
+                val (r, c, v) = picked
                 Text(
                     text = "${heatmap.channels[r].substringBefore(" ")} @ ${heatmap.dayLabels.getOrElse(c) { "D" }}: ${Formatters.formatDecimal(v.toDouble(), 2)}",
                     style = MaterialTheme.typography.labelSmall,
@@ -627,6 +664,12 @@ fun AblationCurvesChart(
     val basePoints = if (showRoc) baseline.rocPoints else baseline.prPoints
     val hybridPoints = if (showRoc) hybrid.rocPoints else hybrid.prPoints
 
+    val sweep = remember(showRoc, hybrid) { Animatable(0f) }
+    LaunchedEffect(showRoc, hybrid) {
+        sweep.snapTo(0f)
+        sweep.animateTo(1f, animationSpec = tween(durationMillis = 500, easing = FastOutSlowInEasing))
+    }
+
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -637,7 +680,7 @@ fun AblationCurvesChart(
                 ExecutiveColors.IndigoBright,
             )
             LegendDot(
-                "ResNet Base (${Formatters.formatDecimal(if (showRoc) baseline.rocAuc else baseline.prAuc, 3)})",
+                "Baseline (${Formatters.formatDecimal(if (showRoc) baseline.rocAuc else baseline.prAuc, 3)})",
                 ExecutiveColors.Slate,
             )
         }
@@ -653,6 +696,7 @@ fun AblationCurvesChart(
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val w = size.width
                 val h = size.height
+                val anim = sweep.value
 
                 for (i in 1..3) {
                     drawLine(gridColor, Offset(w * i / 4f, 0f), Offset(w * i / 4f, h), strokeWidth = 1f)
@@ -671,8 +715,10 @@ fun AblationCurvesChart(
 
                 fun drawCurve(pts: List<Pair<Float, Float>>, color: Color, stroke: Float) {
                     if (pts.isEmpty()) return
+                    val count = max(1, (pts.size * anim).roundToInt().coerceIn(1, pts.size))
                     val path = Path()
-                    pts.forEachIndexed { idx, (xNorm, yNorm) ->
+                    for (idx in 0 until count) {
+                        val (xNorm, yNorm) = pts[idx]
                         val x = xNorm.coerceIn(0f, 1f) * w
                         val y = (1f - yNorm.coerceIn(0f, 1f)) * h
                         if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
@@ -693,27 +739,115 @@ fun AblationCurvesChart(
     }
 }
 
+/**
+ * Interactive 30-day customer engagement + estimated daily churn risk timeline (D-29 to D-0).
+ * Tap or drag across the chart to inspect any day's engagement and risk score.
+ */
 @Composable
-fun MiniSparkline(
-    values: List<Float>,
-    lineColor: Color,
+fun CustomerTimelineChart(
+    engagement30d: List<Float>,
+    finalChurnProb: Double,
     modifier: Modifier = Modifier,
 ) {
-    if (values.isEmpty()) return
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val path = Path()
-        values.forEachIndexed { idx, v ->
-            val x = (idx.toFloat() / max(1, values.lastIndex)) * w
-            val y = (1f - v.coerceIn(0f, 1f)) * h
-            if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
+    if (engagement30d.isEmpty()) return
+
+    val riskTrajectory = remember(engagement30d, finalChurnProb) {
+        val baseStart = (finalChurnProb * 0.65).coerceIn(0.05, 0.85)
+        engagement30d.mapIndexed { idx, eng ->
+            val progress = idx.toFloat() / max(1, engagement30d.lastIndex)
+            val dropPenalty = (1f - eng) * 0.25f
+            val r = baseStart + (finalChurnProb - baseStart) * progress + dropPenalty * (progress - 0.5f)
+            r.toFloat().coerceIn(0.02f, 0.98f)
         }
-        drawPath(
-            path = path,
-            color = lineColor,
-            style = Stroke(width = 4.5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
-        )
+    }
+
+    var selectedDay by remember(engagement30d) { mutableIntStateOf(engagement30d.lastIndex) }
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                LegendDot("Engagement", ExecutiveColors.Teal)
+                LegendDot("Est. Churn Risk", ExecutiveColors.Crimson)
+            }
+            val dayLabel = "D-${engagement30d.lastIndex - selectedDay}"
+            Text(
+                text = "$dayLabel • Eng ${(engagement30d[selectedDay] * 100).roundToInt()}% • Risk ${(riskTrajectory[selectedDay] * 100).roundToInt()}%",
+                style = MaterialTheme.typography.labelSmall,
+                color = ExecutiveColors.Crimson,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(92.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .padding(horizontal = 8.dp, vertical = 10.dp)
+                .pointerInput(engagement30d) {
+                    detectTapGestures { offset ->
+                        val idx = ((offset.x / size.width.coerceAtLeast(1)) * engagement30d.lastIndex)
+                            .roundToInt()
+                            .coerceIn(0, engagement30d.lastIndex)
+                        selectedDay = idx
+                    }
+                }
+                .pointerInput(engagement30d) {
+                    detectHorizontalDragGestures { change, _ ->
+                        val idx = ((change.position.x / size.width.coerceAtLeast(1)) * engagement30d.lastIndex)
+                            .roundToInt()
+                            .coerceIn(0, engagement30d.lastIndex)
+                        selectedDay = idx
+                    }
+                },
+        ) {
+            val w = size.width
+            val h = size.height
+            val denom = max(1, engagement30d.lastIndex).toFloat()
+
+            drawLine(gridColor, Offset(0f, h * 0.5f), Offset(w, h * 0.5f), strokeWidth = 1f)
+
+            fun drawSeries(vals: List<Float>, color: Color, stroke: Float) {
+                val path = Path()
+                vals.forEachIndexed { i, v ->
+                    val x = (i / denom) * w
+                    val y = (1f - v.coerceIn(0f, 1f)) * h
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(path, color, style = Stroke(stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+
+            drawSeries(engagement30d, ExecutiveColors.Teal, 4f)
+            drawSeries(riskTrajectory, ExecutiveColors.Crimson, 4.5f)
+
+            val selX = (selectedDay / denom) * w
+            val engY = (1f - engagement30d[selectedDay].coerceIn(0f, 1f)) * h
+            val riskY = (1f - riskTrajectory[selectedDay].coerceIn(0f, 1f)) * h
+            drawLine(
+                color = gridColor,
+                start = Offset(selX, 0f),
+                end = Offset(selX, h),
+                strokeWidth = 2f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 4f), 0f),
+            )
+            drawCircle(ExecutiveColors.Teal, radius = 6f, center = Offset(selX, engY))
+            drawCircle(ExecutiveColors.Crimson, radius = 6.5f, center = Offset(selX, riskY))
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("D-29", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Drag or tap timeline to scrub", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("D-0 (Now)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 

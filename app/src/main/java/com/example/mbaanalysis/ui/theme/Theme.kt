@@ -1,16 +1,22 @@
 package com.example.mbaanalysis.ui.theme
 
+import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.example.mbaanalysis.model.CampaignStatus
 import com.example.mbaanalysis.model.ChurnQuadrant
+import com.example.mbaanalysis.model.ThemeMode
 
 object ExecutiveColors {
     val Crimson = Color(0xFFDC2626)
@@ -31,6 +37,13 @@ fun ChurnQuadrant.accentColor(): Color = when (this) {
     ChurnQuadrant.HIGH_CLV_LOW_RISK -> ExecutiveColors.Emerald
     ChurnQuadrant.LOW_CLV_HIGH_RISK -> ExecutiveColors.Amber
     ChurnQuadrant.LOW_CLV_LOW_RISK -> ExecutiveColors.Slate
+}
+
+fun CampaignStatus.accentColor(): Color = when (this) {
+    CampaignStatus.UNCONTACTED -> ExecutiveColors.Slate
+    CampaignStatus.CONTACTED -> ExecutiveColors.IndigoBright
+    CampaignStatus.RETAINED -> ExecutiveColors.Emerald
+    CampaignStatus.LOST -> ExecutiveColors.Crimson
 }
 
 private val LightColors = lightColorScheme(
@@ -113,11 +126,26 @@ private val ExecutiveTypography = Typography(
 
 @Composable
 fun MbaAnalysisTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
+    val useDark = when (themeMode) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.DARK -> true
+        ThemeMode.LIGHT -> false
+    }
+    val context = LocalContext.current
+    val colorScheme = when {
+        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+            if (useDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+        }
+        useDark -> DarkColors
+        else -> LightColors
+    }
+
     MaterialTheme(
-        colorScheme = if (darkTheme) DarkColors else LightColors,
+        colorScheme = colorScheme,
         typography = ExecutiveTypography,
         content = content,
     )

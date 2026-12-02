@@ -1,15 +1,23 @@
 package com.example.mbaanalysis
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -18,19 +26,29 @@ import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Insights
 import androidx.compose.material.icons.rounded.Science
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -41,21 +59,27 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.mbaanalysis.model.CampaignStatus
 import com.example.mbaanalysis.ui.MainViewModel
 import com.example.mbaanalysis.ui.screens.CustomerDetailSheet
 import com.example.mbaanalysis.ui.screens.ExecutiveScreen
 import com.example.mbaanalysis.ui.screens.ExplainabilityScreen
+import com.example.mbaanalysis.ui.screens.ExportOptionsSheet
+import com.example.mbaanalysis.ui.screens.OnboardingScreen
 import com.example.mbaanalysis.ui.screens.PipelineLabScreen
+import com.example.mbaanalysis.ui.screens.SettingsAndHistorySheet
 import com.example.mbaanalysis.ui.screens.TargetsScreen
 import com.example.mbaanalysis.ui.theme.MbaAnalysisTheme
+import dagger.hilt.android.AndroidEntryPoint
 
-private enum class AppTab(val label: String, val icon: ImageVector) {
+enum class AppTab(val label: String, val icon: ImageVector) {
     EXECUTIVE("Executive", Icons.Rounded.Analytics),
     TARGETS("Targets", Icons.Rounded.Groups),
     EXPLAIN("SHAP & ML", Icons.Rounded.Insights),
     LAB("Scoring Lab", Icons.Rounded.Science),
 }
 
+@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -64,8 +88,17 @@ class MainActivity : ComponentActivity() {
             window.isNavigationBarContrastEnforced = false
         }
         setContent {
-            MbaAnalysisTheme {
-                ClvChurnApp()
+            val viewModel: MainViewModel = viewModel()
+            val state by viewModel.uiState.collectAsStateWithLifecycle()
+            MbaAnalysisTheme(
+                themeMode = state.themeMode,
+                dynamicColor = state.dynamicColor,
+            ) {
+                if (state.settingsLoaded && !state.onboardingCompleted) {
+                    OnboardingScreen(onFinish = viewModel::completeOnboarding)
+                } else {
+                    ClvChurnApp(viewModel = viewModel)
+                }
             }
         }
     }
@@ -73,12 +106,35 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ClvChurnApp(viewModel: MainViewModel = viewModel()) {
+private fun ClvChurnApp(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var activeTab by rememberSaveable { mutableStateOf(AppTab.EXECUTIVE) }
+    var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
+    var showExportSheet by rememberSaveable { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
 
-    fun shareBrief() {
+    LaunchedEffect(state.snackbarMessage) {
+        val msg = state.snackbarMessage
+        if (msg != null) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearSnackbar()
+        }
+    }
+
+    val csvPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.importCsvFile(uri)
+        }
+    }
+
+    fun launchCsvPicker() {
+        csvPickerLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/plain", "application/octet-stream"))
+    }
+
+    fun shareTextBrief() {
         val text = viewModel.buildExecutiveReportText()
         if (text.isNotBlank()) {
             val intent = Intent(Intent.ACTION_SEND).apply {
@@ -90,127 +146,238 @@ private fun ClvChurnApp(viewModel: MainViewModel = viewModel()) {
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    titleContentColor = MaterialTheme.colorScheme.onSurface,
-                ),
-                title = {
-                    Column {
-                        Text(
-                            text = "CLV & Churn Strategy",
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = state.selectedDataset.subtitle,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                },
-            )
-        },
-        bottomBar = {
-            NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surface,
-            ) {
-                AppTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = activeTab == tab,
-                        onClick = { activeTab = tab },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
-                    )
-                }
-            }
-        },
-    ) { innerPadding ->
-        when {
-            state.isLoading -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        CircularProgressIndicator()
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "Scoring ${state.selectedDataset.shortLabel} with Hybrid CLV + Churn Engine…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-            state.errorMessage != null -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding)
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = state.errorMessage ?: "Unknown error",
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-            }
-            else -> {
-                when (activeTab) {
-                    AppTab.EXECUTIVE -> ExecutiveScreen(
-                        state = state,
-                        contentPadding = innerPadding,
-                        onSelectDataset = viewModel::selectDataset,
-                        onToggleCurrency = viewModel::toggleCurrencyDisplay,
-                        onSelectMatrixQuadrant = viewModel::selectMatrixQuadrant,
-                        onUpdateAssumptions = viewModel::updateAssumptions,
-                        onInspectCustomer = viewModel::openCustomerInspector,
-                        onShareExecutiveReport = ::shareBrief,
-                    )
-                    AppTab.TARGETS -> TargetsScreen(
-                        state = state,
-                        contentPadding = innerPadding,
-                        onSearchQueryChange = viewModel::updateSearchQuery,
-                        onSelectQuadrant = viewModel::updateFilterQuadrant,
-                        onToggleTopSlice = viewModel::toggleTopTargetSlice,
-                        onSelectSort = viewModel::updateSortOption,
-                        onSelectCustomer = viewModel::openCustomerInspector,
-                    )
-                    AppTab.EXPLAIN -> ExplainabilityScreen(
-                        state = state,
-                        contentPadding = innerPadding,
-                    )
-                    AppTab.LAB -> PipelineLabScreen(
-                        state = state,
-                        contentPadding = innerPadding,
-                        onUpdateScenario = viewModel::updateCustomScenario,
-                        onShareExecutiveReport = ::shareBrief,
-                    )
-                }
-            }
+    fun shareFileUri(uri: Uri, mimeType: String, chooserTitle: String) {
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
+        context.startActivity(Intent.createChooser(intent, chooserTitle))
+    }
 
-        val inspected = state.inspectedCustomer
-        val whatIfRes = state.whatIfResult
-        if (inspected != null && whatIfRes != null) {
-            CustomerDetailSheet(
-                customer = inspected,
-                intervention = state.whatIfIntervention,
-                whatIfResult = whatIfRes,
-                currencySymbol = state.assumptions.currencySymbol,
-                onUpdateIntervention = viewModel::updateWhatIfIntervention,
-                onDismiss = viewModel::dismissCustomerInspector,
-            )
+    fun exportCsv() {
+        viewModel.exportFilteredTargetsCsv { uri ->
+            shareFileUri(uri, "text/csv", "Share Priority Targets CSV")
+        }
+    }
+
+    fun exportPdf() {
+        viewModel.exportExecutivePdf { uri ->
+            shareFileUri(uri, "application/pdf", "Share Executive PDF Brief")
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val useNavRail = maxWidth >= 600.dp
+        val isWideScreen = maxWidth >= 720.dp
+        val useTwoPaneTargets = maxWidth >= 840.dp
+
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    ),
+                    title = {
+                        Column {
+                            Text(
+                                text = "CLV & Churn Strategy",
+                                style = MaterialTheme.typography.titleLarge,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = state.snapshot?.datasetLabel?.let { "$it • ${state.selectedDataset.subtitle}" }
+                                    ?: state.selectedDataset.subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = ::launchCsvPicker) {
+                            Icon(Icons.Rounded.UploadFile, contentDescription = "Import CSV")
+                        }
+                        IconButton(onClick = { showExportSheet = true }) {
+                            Icon(Icons.Rounded.Share, contentDescription = "Export Reports")
+                        }
+                        IconButton(onClick = { showSettingsSheet = true }) {
+                            Icon(Icons.Rounded.Settings, contentDescription = "Settings & History")
+                        }
+                    },
+                )
+            },
+            bottomBar = {
+                if (!useNavRail) {
+                    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                        AppTab.entries.forEach { tab ->
+                            NavigationBarItem(
+                                selected = activeTab == tab,
+                                onClick = { activeTab = tab },
+                                icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Row(modifier = Modifier.fillMaxSize()) {
+                if (useNavRail) {
+                    NavigationRail(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .padding(top = innerPadding.calculateTopPadding()),
+                    ) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        AppTab.entries.forEach { tab ->
+                            NavigationRailItem(
+                                selected = activeTab == tab,
+                                onClick = { activeTab = tab },
+                                icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                label = { Text(tab.label, style = MaterialTheme.typography.labelSmall) },
+                            )
+                        }
+                    }
+                }
+
+                val contentPad = if (useNavRail) {
+                    PaddingValues(
+                        top = innerPadding.calculateTopPadding(),
+                        bottom = innerPadding.calculateBottomPadding(),
+                    )
+                } else {
+                    innerPadding
+                }
+
+                Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    when {
+                        state.isLoading -> {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(contentPad),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                            ) {
+                                CircularProgressIndicator()
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text(
+                                    text = "Scoring ${state.selectedDataset.shortLabel} with CLV + Churn Engine…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        state.errorMessage != null -> {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(contentPad)
+                                    .padding(24.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = state.errorMessage ?: "Unknown error",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                        else -> {
+                            Crossfade(targetState = activeTab, label = "tabCrossfade") { tab ->
+                                when (tab) {
+                                    AppTab.EXECUTIVE -> ExecutiveScreen(
+                                        state = state,
+                                        contentPadding = contentPad,
+                                        isWideScreen = isWideScreen,
+                                        onSelectDataset = viewModel::selectDataset,
+                                        onImportCsvClick = ::launchCsvPicker,
+                                        onToggleCurrency = viewModel::toggleCurrencyDisplay,
+                                        onSelectMatrixQuadrant = viewModel::selectMatrixQuadrant,
+                                        onUpdateAssumptions = viewModel::updateAssumptions,
+                                        onSaveRunSnapshot = viewModel::saveCurrentRunSnapshot,
+                                        onInspectCustomer = viewModel::openCustomerInspector,
+                                        onOpenExportSheet = { showExportSheet = true },
+                                    )
+                                    AppTab.TARGETS -> TargetsScreen(
+                                        state = state,
+                                        contentPadding = contentPad,
+                                        useTwoPane = useTwoPaneTargets,
+                                        onSearchQueryChange = viewModel::updateSearchQuery,
+                                        onSelectQuadrant = viewModel::updateFilterQuadrant,
+                                        onSelectContract = viewModel::updateFilterContract,
+                                        onSelectCampaignStatusFilter = viewModel::updateFilterCampaignStatus,
+                                        onToggleTopSlice = viewModel::toggleTopTargetSlice,
+                                        onSelectSort = viewModel::updateSortOption,
+                                        onSelectCustomer = viewModel::openCustomerInspector,
+                                        onUpdateCampaignStatus = viewModel::updateCampaignStatus,
+                                        onClearCampaignTracker = viewModel::clearCampaignTracker,
+                                        onUpdateWhatIf = viewModel::updateWhatIfIntervention,
+                                        onExportTargetsCsv = ::exportCsv,
+                                    )
+                                    AppTab.EXPLAIN -> ExplainabilityScreen(
+                                        state = state,
+                                        contentPadding = contentPad,
+                                    )
+                                    AppTab.LAB -> PipelineLabScreen(
+                                        state = state,
+                                        contentPadding = contentPad,
+                                        onUpdateScenario = viewModel::updateCustomScenario,
+                                        onImportCsvClick = ::launchCsvPicker,
+                                        onExportPdf = ::exportPdf,
+                                        onExportCsv = ::exportCsv,
+                                        onShareExecutiveReport = ::shareTextBrief,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Show ModalBottomSheet on compact/phone screens OR when inspecting from Executive tab
+            val inspected = state.inspectedCustomer
+            val whatIfRes = state.whatIfResult
+            val embeddedInTargetsPane = useTwoPaneTargets && activeTab == AppTab.TARGETS
+            if (inspected != null && whatIfRes != null && !embeddedInTargetsPane) {
+                CustomerDetailSheet(
+                    customer = inspected,
+                    campaignStatus = state.campaignStatuses[inspected.id] ?: CampaignStatus.UNCONTACTED,
+                    intervention = state.whatIfIntervention,
+                    whatIfResult = whatIfRes,
+                    currencySymbol = state.assumptions.currencySymbol,
+                    onUpdateCampaignStatus = { st -> viewModel.updateCampaignStatus(inspected.id, st) },
+                    onUpdateIntervention = viewModel::updateWhatIfIntervention,
+                    onDismiss = viewModel::dismissCustomerInspector,
+                )
+            }
+
+            if (showSettingsSheet) {
+                SettingsAndHistorySheet(
+                    themeMode = state.themeMode,
+                    dynamicColor = state.dynamicColor,
+                    savedRuns = state.savedRuns,
+                    onSetThemeMode = viewModel::setThemeMode,
+                    onSetDynamicColor = viewModel::setDynamicColor,
+                    onReplayOnboarding = viewModel::replayOnboarding,
+                    onDeleteRun = viewModel::deleteSavedRun,
+                    onDismiss = { showSettingsSheet = false },
+                )
+            }
+
+            if (showExportSheet) {
+                ExportOptionsSheet(
+                    targetCount = state.filteredTargets.size,
+                    onExportPdf = ::exportPdf,
+                    onExportCsv = ::exportCsv,
+                    onShareTextBrief = ::shareTextBrief,
+                    onDismiss = { showExportSheet = false },
+                )
+            }
         }
     }
 }

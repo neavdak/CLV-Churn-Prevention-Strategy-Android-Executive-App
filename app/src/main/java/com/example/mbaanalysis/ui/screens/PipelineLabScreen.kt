@@ -19,11 +19,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -32,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.mbaanalysis.engine.Formatters
@@ -49,6 +54,9 @@ fun PipelineLabScreen(
     state: MainUiState,
     contentPadding: PaddingValues,
     onUpdateScenario: ((CustomScenarioInput) -> CustomScenarioInput) -> Unit,
+    onImportCsvClick: () -> Unit,
+    onExportPdf: () -> Unit,
+    onExportCsv: () -> Unit,
     onShareExecutiveReport: () -> Unit,
 ) {
     val snap = state.snapshot ?: return
@@ -193,35 +201,76 @@ fun PipelineLabScreen(
             }
         }
 
-        // 3. Repo Architecture & Methodology Card
+        // 3. Data Import & Executive Export Actions
+        item {
+            SectionCard(
+                title = "Data Import & Deliverables",
+                subtitle = "Bring your own CRM / DGX predictions CSV or export boardroom deliverables",
+            ) {
+                OutlinedButton(
+                    onClick = onImportCsvClick,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Import Custom Customer / DGX Predictions CSV")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Button(
+                        onClick = onExportPdf,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("PDF Brief", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Button(
+                        onClick = onExportCsv,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Icon(Icons.Rounded.TableChart, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Target CSV", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onShareExecutiveReport,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Share Plain Text Summary")
+                }
+            }
+        }
+
+        // 4. Repo Architecture & Methodology Card
         item {
             SectionCard(
                 title = "DGX Hybrid Pipeline Architecture",
                 subtitle = "neavdak/1.-Customer-Lifetime-Value--CLV----Churn-Prevention-Strategy",
             ) {
                 PipelineStepRow("1", "Polars Streaming + 30d Sequence Tensor", "src/data_prep.py • (N, 30, 7) memory-mapped behavioral logs + RFM summary")
-                PipelineStepRow("2", "Hybrid Conv1D + BiGRU + Self-Attention + ResNet", "src/model_tf.py • Binary Focal Loss, mixed_float16 Tensor Cores, Platt calibration")
+                PipelineStepRow("2", "Trained L2 Weights & Hybrid Sequence Architecture", "telco_trained_model.json (80/20 Telco split) + DGX Conv1D+BiGRU+Attention CSV ingestion")
                 PipelineStepRow("3", "BG/NBD + Gamma-Gamma 12M CLV", "src/clv_model.py • lifetimes probabilistic purchase & monetary value forecast")
-                PipelineStepRow("4", "Dual-Input GPU SHAP + Temporal Heatmap", "src/explain_shap.py • GradientExplainer across tabular & 30d sequence branches")
-                PipelineStepRow("5", "2×2 Matrix & ROI Sensitivity Curve", "src/prioritization_matrix.py • Top value-at-risk targeting & net saved optimization")
-
-                Spacer(modifier = Modifier.height(10.dp))
-                Button(
-                    onClick = onShareExecutiveReport,
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                ) {
-                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Export & Share Executive Brief")
-                }
+                PipelineStepRow("4", "Dual-Input SHAP + 30-Day Temporal Heatmap", "src/explain_shap.py • Exact standardized feature attributions + sequence heatmap")
+                PipelineStepRow("5", "2×2 Matrix, ROI Curve & Campaign Tracker", "src/prioritization_matrix.py • Room-persisted outreach tracking vs. predicted lift")
             }
         }
     }
 }
 
 @Composable
-private fun LabStat(label: String, value: String, color: androidx.compose.ui.graphics.Color) {
+private fun LabStat(label: String, value: String, color: Color) {
     Column {
         Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text(value, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = color)

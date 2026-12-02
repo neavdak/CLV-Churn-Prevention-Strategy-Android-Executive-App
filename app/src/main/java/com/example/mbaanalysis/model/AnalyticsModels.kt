@@ -9,14 +9,20 @@ enum class DatasetType(
     TELCO(
         displayName = "IBM Telco Churn",
         shortLabel = "Telco (7,043)",
-        subtitle = "7,043 Real Customer Accounts • Billing & Service Logs",
+        subtitle = "7,043 Real Accounts • Trained L2 Model Weights",
         defaultCurrency = "$",
     ),
     KKBOX(
         displayName = "KKBox Behavioral Logs",
         shortLabel = "KKBox (2,500)",
-        subtitle = "2,500 Subscription Accounts • 30-Day Listening Sequences",
+        subtitle = "2,500 Synthetic Accounts • 30-Day Listening Sequences",
         defaultCurrency = "₹",
+    ),
+    CUSTOM_CSV(
+        displayName = "Imported CSV Dataset",
+        shortLabel = "My CSV",
+        subtitle = "User-Uploaded CSV • On-Device Scored",
+        defaultCurrency = "$",
     ),
 }
 
@@ -58,12 +64,66 @@ enum class TargetSortOption(val label: String) {
     CLV_12M("12M CLV"),
 }
 
+enum class CampaignStatus(val label: String) {
+    UNCONTACTED("Uncontacted"),
+    CONTACTED("Contacted"),
+    RETAINED("Retained"),
+    LOST("Lost"),
+}
+
+enum class ThemeMode(val label: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark"),
+}
+
+enum class TargetSegmentScope(val label: String) {
+    ALL_CUSTOMERS("All Accounts"),
+    VIP_AT_RISK_ONLY("VIP At-Risk Only"),
+    HIGH_RISK_ONLY("All High-Risk"),
+}
+
 data class BusinessAssumptions(
     val targetFraction: Double = 0.10,
     val retentionDiscountRate: Double = 0.15,
     val expectedRetentionLift: Double = 0.40,
     val currencySymbol: String = "$",
     val currencyMultiplier: Double = 1.0,
+    val targetSegmentScope: TargetSegmentScope = TargetSegmentScope.ALL_CUSTOMERS,
+)
+
+data class ModelMetadata(
+    val modelVersion: String,
+    val trainedOnRows: Int,
+    val validatedOnRows: Int,
+    val holdoutHybridRocAuc: Double,
+    val holdoutBaselineRocAuc: Double,
+    val isTrainedWeights: Boolean,
+    val sourceLabel: String,
+)
+
+data class CampaignSummary(
+    val contactedCount: Int = 0,
+    val retainedCount: Int = 0,
+    val lostCount: Int = 0,
+    val observedSaveRate: Double? = null,
+    val predictedLift: Double = 0.40,
+    val realizedSavedRevenue: Double = 0.0,
+) {
+    val totalTracked: Int get() = contactedCount + retainedCount + lostCount
+    val resolvedCount: Int get() = retainedCount + lostCount
+}
+
+data class SavedRunSummary(
+    val id: Long,
+    val datasetName: String,
+    val accountCount: Int,
+    val targetFraction: Double,
+    val discountRate: Double,
+    val retentionLift: Double,
+    val netRevenueSaved: Double,
+    val currencySymbol: String,
+    val timestampMillis: Long,
 )
 
 data class ShapFeatureImpact(
@@ -120,7 +180,10 @@ data class RoiDepthPoint(
     val discountCost: Double,
     val grossRevenueSaved: Double,
     val netRevenueSaved: Double,
-)
+) {
+    val roiPercent: Double
+        get() = if (discountCost > 0.0) (netRevenueSaved / discountCost) * 100.0 else 0.0
+}
 
 data class QuadrantSummary(
     val quadrant: ChurnQuadrant,
@@ -181,6 +244,8 @@ data class CustomScenarioInput(
 
 data class AnalyticsSnapshot(
     val dataset: DatasetType,
+    val datasetLabel: String,
+    val modelMetadata: ModelMetadata,
     val assumptions: BusinessAssumptions,
     val customers: List<CustomerRecord>,
     val matrixSample: List<CustomerRecord>,
@@ -191,6 +256,7 @@ data class AnalyticsSnapshot(
     val totalPortfolioClv12m: Double,
     val totalPortfolioRevenueAtRisk: Double,
     val currentTargetMetrics: RoiDepthPoint,
+    val baselineTargetMetrics: RoiDepthPoint,
     val optimalTargetPoint: RoiDepthPoint,
     val roiCurve: List<RoiDepthPoint>,
     val quadrantSummaries: List<QuadrantSummary>,

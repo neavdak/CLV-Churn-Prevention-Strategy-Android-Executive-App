@@ -1,0 +1,121 @@
+{
+  "modelVersion": "telco-l2-logreg-v1",
+  "trainedOnRows": 5634,
+  "validatedOnRows": 1409,
+  "holdoutHybridRocAuc": 0.8651,
+  "holdoutBaselineRocAuc": 0.8525,
+  "hybrid": {
+    "features": [
+      "is_month_to_month",
+      "is_one_year",
+      "is_two_year",
+      "log_tenure",
+      "is_fiber_optic",
+      "is_no_internet",
+      "is_electronic_check",
+      "has_online_security",
+      "has_tech_support",
+      "is_paperless",
+      "is_senior",
+      "has_partner",
+      "has_dependents",
+      "active_services",
+      "monthly_charges",
+      "spend_ratio",
+      "early_mtm_interaction",
+      "fiber_no_security"
+    ],
+    "means": [
+      0.551296,
+      0.207135,
+      0.241569,
+      3.029856,
+      0.440362,
+      0.215477,
+      0.336883,
+      0.287895,
+      0.290912,
+      0.590522,
+      0.159034,
+      0.483138,
+      0.300674,
+      3.355698,
+      64.723048,
+      1.002031,
+      0.202698,
+      0.320021
+    ],
+    "stds": [
+      0.497362,
+      0.405253,
+      0.428034,
+      1.159463,
+      0.496431,
+      0.411153,
+      0.472645,
+      0.452782,
+      0.454183,
+      0.491738,
+      0.365708,
+      0.499716,
+      0.458551,
+      2.063045,
+      30.082355,
+      0.051236,
+      0.402009,
+      0.466484
+    ],
+    "weights": [
+      0.346814,
+      -0.009286,
+      -0.394194,
+      -0.648262,
+      0.21644,
+      -0.30825,
+      0.185271,
+      -0.143774,
+      -0.152312,
+      0.160747,
+      0.094004,
+      0.01575,
+      -0.04376,
+      0.139681,
+      0.156076,
+      -0.005274,
+      0.083849,
+      0.130195
+    ],
+    "bias": -1.57399
+  },
+  "baseline": {
+    "features": [
+      "is_month_to_month",
+      "is_two_year",
+      "log_tenure",
+      "is_fiber_optic",
+      "is_electronic_check"
+    ],
+    "means": [
+      0.551296,
+      0.241569,
+      3.029856,
+      0.440362,
+      0.336883
+    ],
+    "stds": [
+      0.497362,
+      0.428034,
+      1.159463,
+      0.496431,
+      0.472645
+    ],
+    "weights": [
+      0.393934,
+      -0.286035,
+      -0.48273,
+      0.45794,
+      0.252813
+    ],
+    "bias": -1.356297
+  }
+}

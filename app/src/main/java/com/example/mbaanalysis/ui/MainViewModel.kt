@@ -1,79 +1,136 @@
 package com.example.mbaanalysis.ui
 
-import android.app.Application
-import androidx.lifecycle.AndroidViewModel
+import android.net.Uri
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.mbaanalysis.data.repository.AnalyticsRepository
 import com.example.mbaanalysis.engine.ChurnClvEngine
 import com.example.mbaanalysis.engine.Formatters
 import com.example.mbaanalysis.engine.ScoredCohort
 import com.example.mbaanalysis.model.AnalyticsSnapshot
 import com.example.mbaanalysis.model.BusinessAssumptions
+import com.example.mbaanalysis.model.CampaignStatus
+import com.example.mbaanalysis.model.CampaignSummary
 import com.example.mbaanalysis.model.ChurnQuadrant
 import com.example.mbaanalysis.model.CustomScenarioInput
 import com.example.mbaanalysis.model.CustomerRecord
 import com.example.mbaanalysis.model.DatasetType
+import com.example.mbaanalysis.model.SavedRunSummary
 import com.example.mbaanalysis.model.TargetSortOption
+import com.example.mbaanalysis.model.ThemeMode
 import com.example.mbaanalysis.model.WhatIfIntervention
 import com.example.mbaanalysis.model.WhatIfResult
+import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.concurrent.ConcurrentHashMap
+import javax.inject.Inject
 
 data class MainUiState(
     val isLoading: Boolean = true,
     val errorMessage: String? = null,
+    val snackbarMessage: String? = null,
     val selectedDataset: DatasetType = DatasetType.TELCO,
+    val hasImportedCustomCsv: Boolean = false,
+    val importedDatasetName: String? = null,
     val assumptions: BusinessAssumptions = BusinessAssumptions(),
     val snapshot: AnalyticsSnapshot? = null,
     val selectedMatrixQuadrant: ChurnQuadrant? = null,
     // Targets tab filters
     val searchQuery: String = "",
     val filterQuadrant: ChurnQuadrant? = null,
+    val filterContract: String? = null,
+    val filterCampaignStatus: CampaignStatus? = null,
     val topTargetSliceOnly: Boolean = false,
     val sortOption: TargetSortOption = TargetSortOption.REVENUE_AT_RISK,
     val filteredTargets: List<CustomerRecord> = emptyList(),
-    // Customer 360 + What-If sheet
+    // Campaign tracker
+    val campaignStatuses: Map<String, CampaignStatus> = emptyMap(),
+    val campaignSummary: CampaignSummary = CampaignSummary(),
+    // Customer 360 + What-If sheet / detail pane
     val inspectedCustomer: CustomerRecord? = null,
     val whatIfIntervention: WhatIfIntervention = WhatIfIntervention(),
     val whatIfResult: WhatIfResult? = null,
     // Lab tab
     val customScenario: CustomScenarioInput = CustomScenarioInput(),
     val customScoredCustomer: CustomerRecord? = null,
+    // Settings, Onboarding & Saved Runs
+    val settingsLoaded: Boolean = false,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val dynamicColor: Boolean = false,
+    val onboardingCompleted: Boolean = true,
+    val savedRuns: List<SavedRunSummary> = emptyList(),
 )
 
-class MainViewModel(application: Application) : AndroidViewModel(application) {
+@HiltViewModel
+class MainViewModel @Inject constructor(
+    private val repository: AnalyticsRepository,
+) : ViewModel() {
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
-    private val cohortCache = ConcurrentHashMap<DatasetType, ScoredCohort>()
+    private var activeCohort: ScoredCohort? = null
+    private var campaignObserverJob: Job? = null
 
     init {
-        loadDataset(DatasetType.TELCO)
+        observeSettingsAndRuns()
+        initializeStartup()
+    }
+
+    private fun observeSettingsAndRuns() {
+        viewModelScope.launch {
+            repository.userSettings.collect { settings ->
+                _uiState.update {
+                    it.copy(
+                        settingsLoaded = true,
+                        themeMode = settings.themeMode,
+                        dynamicColor = settings.dynamicColor,
+                        onboardingCompleted = settings.onboardingCompleted,
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            repository.savedRuns.collect { runs ->
+                _uiState.update { it.copy(savedRuns = runs) }
+            }
+        }
+    }
+
+    private fun initializeStartup() {
+        viewModelScope.launch {
+            val savedSettings = repository.userSettings.first()
+            val hasCustom = repository.hasImportedCustomCsv()
+            val customName = repository.getImportedDatasetName()
+            _uiState.update {
+                it.copy(
+                    hasImportedCustomCsv = hasCustom,
+                    importedDatasetName = customName,
+                    assumptions = it.assumptions.copy(
+                        targetFraction = savedSettings.savedTargetFraction,
+                        retentionDiscountRate = savedSettings.savedDiscountRate,
+                        expectedRetentionLift = savedSettings.savedRetentionLift,
+                    ),
+                )
+            }
+            loadDataset(DatasetType.TELCO)
+        }
     }
 
     fun selectDataset(dataset: DatasetType) {
-        if (_uiState.value.selectedDataset == dataset && cohortCache.containsKey(dataset)) return
+        if (_uiState.value.selectedDataset == dataset && activeCohort?.dataset == dataset) return
+        val current = _uiState.value.assumptions
         val defaultAssumptions = when (dataset) {
-            DatasetType.TELCO -> BusinessAssumptions(
-                targetFraction = 0.10,
-                retentionDiscountRate = 0.15,
-                expectedRetentionLift = 0.40,
-                currencySymbol = "$",
-                currencyMultiplier = 1.0,
-            )
-            DatasetType.KKBOX -> BusinessAssumptions(
-                targetFraction = 0.10,
-                retentionDiscountRate = 0.15,
-                expectedRetentionLift = 0.40,
-                currencySymbol = "₹",
-                currencyMultiplier = 1.0,
-            )
+            DatasetType.TELCO -> current.copy(currencySymbol = "$", currencyMultiplier = 1.0)
+            DatasetType.KKBOX -> current.copy(currencySymbol = "₹", currencyMultiplier = 1.0)
+            DatasetType.CUSTOM_CSV -> current.copy(currencySymbol = "$", currencyMultiplier = 1.0)
         }
         _uiState.update {
             it.copy(
@@ -81,31 +138,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 assumptions = defaultAssumptions,
                 selectedMatrixQuadrant = null,
                 filterQuadrant = null,
+                filterContract = null,
+                filterCampaignStatus = null,
                 inspectedCustomer = null,
+                whatIfResult = null,
             )
         }
         loadDataset(dataset)
     }
 
-    private fun loadDataset(dataset: DatasetType) {
+    fun importCsvFile(uri: Uri) {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, errorMessage = null) }
             try {
-                val cohort = cohortCache[dataset] ?: withContext(Dispatchers.IO) {
-                    when (dataset) {
-                        DatasetType.TELCO -> {
-                            getApplication<Application>().assets
-                                .open("telco_customer_churn.csv")
-                                .use { stream -> ChurnClvEngine.loadTelcoCohort(stream) }
-                        }
-                        DatasetType.KKBOX -> {
-                            ChurnClvEngine.generateKkboxCohort(count = 2500, seed = 42)
-                        }
-                    }.also { loaded ->
-                        cohortCache[dataset] = loaded
-                    }
-                }
-                val assumptions = _uiState.value.assumptions
+                val cohort = repository.importCsvFromUri(uri)
+                activeCohort = cohort
+                val assumptions = _uiState.value.assumptions.copy(
+                    currencySymbol = "$",
+                    currencyMultiplier = 1.0,
+                )
                 val snapshot = withContext(Dispatchers.Default) {
                     ChurnClvEngine.buildSnapshot(cohort, assumptions)
                 }
@@ -118,14 +169,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { state ->
                     val filtered = applyTargetFilters(
                         snapshot = snapshot,
+                        statuses = emptyMap(),
+                        query = "",
+                        quadrant = null,
+                        contract = null,
+                        campaignStatus = null,
+                        topSliceOnly = false,
+                        sort = state.sortOption,
+                    )
+                    state.copy(
+                        isLoading = false,
+                        selectedDataset = DatasetType.CUSTOM_CSV,
+                        hasImportedCustomCsv = true,
+                        importedDatasetName = cohort.datasetLabel,
+                        assumptions = assumptions,
+                        snapshot = snapshot,
+                        searchQuery = "",
+                        filterQuadrant = null,
+                        filterContract = null,
+                        filterCampaignStatus = null,
+                        topTargetSliceOnly = false,
+                        filteredTargets = filtered,
+                        inspectedCustomer = null,
+                        whatIfResult = null,
+                        customScoredCustomer = customScored,
+                        snackbarMessage = "Imported ${Formatters.formatCount(snapshot.totalAccounts)} accounts from ${cohort.datasetLabel}",
+                    )
+                }
+                observeCampaignForDataset(DatasetType.CUSTOM_CSV.name)
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        snackbarMessage = "CSV import failed: ${t.message ?: "Invalid format"}",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun loadDataset(dataset: DatasetType) {
+        observeCampaignForDataset(dataset.name)
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            try {
+                val cohort = repository.getCohort(dataset)
+                activeCohort = cohort
+                val assumptions = _uiState.value.assumptions
+                val snapshot = withContext(Dispatchers.Default) {
+                    ChurnClvEngine.buildSnapshot(cohort, assumptions)
+                }
+                val customScored = ChurnClvEngine.scoreCustomScenario(
+                    _uiState.value.customScenario,
+                    assumptions,
+                    snapshot.clvMedianCutoff,
+                    snapshot.churnProbMedianCutoff,
+                )
+                _uiState.update { state ->
+                    val summary = ChurnClvEngine.computeCampaignSummary(
+                        snapshot.customers,
+                        state.campaignStatuses,
+                        assumptions.expectedRetentionLift,
+                    )
+                    val filtered = applyTargetFilters(
+                        snapshot = snapshot,
+                        statuses = state.campaignStatuses,
                         query = state.searchQuery,
                         quadrant = state.filterQuadrant,
+                        contract = state.filterContract,
+                        campaignStatus = state.filterCampaignStatus,
                         topSliceOnly = state.topTargetSliceOnly,
                         sort = state.sortOption,
                     )
                     state.copy(
                         isLoading = false,
                         snapshot = snapshot,
+                        campaignSummary = summary,
                         filteredTargets = filtered,
                         customScoredCustomer = customScored,
                     )
@@ -141,9 +260,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun observeCampaignForDataset(datasetKey: String) {
+        campaignObserverJob?.cancel()
+        campaignObserverJob = viewModelScope.launch {
+            repository.observeCampaignStatuses(datasetKey).collect { statuses ->
+                _uiState.update { state ->
+                    val snap = state.snapshot
+                    val summary = if (snap != null) {
+                        ChurnClvEngine.computeCampaignSummary(
+                            snap.customers,
+                            statuses,
+                            state.assumptions.expectedRetentionLift,
+                        )
+                    } else {
+                        CampaignSummary(predictedLift = state.assumptions.expectedRetentionLift)
+                    }
+                    val filtered = if (snap != null) {
+                        applyTargetFilters(
+                            snapshot = snap,
+                            statuses = statuses,
+                            query = state.searchQuery,
+                            quadrant = state.filterQuadrant,
+                            contract = state.filterContract,
+                            campaignStatus = state.filterCampaignStatus,
+                            topSliceOnly = state.topTargetSliceOnly,
+                            sort = state.sortOption,
+                        )
+                    } else {
+                        state.filteredTargets
+                    }
+                    state.copy(
+                        campaignStatuses = statuses,
+                        campaignSummary = summary,
+                        filteredTargets = filtered,
+                    )
+                }
+            }
+        }
+    }
+
     fun updateAssumptions(transform: (BusinessAssumptions) -> BusinessAssumptions) {
         val current = _uiState.value
-        val cohort = cohortCache[current.selectedDataset] ?: return
+        val cohort = activeCohort ?: return
         val newAssumptions = transform(current.assumptions)
         val snapshot = ChurnClvEngine.buildSnapshot(cohort, newAssumptions)
         val customScored = ChurnClvEngine.scoreCustomScenario(
@@ -153,18 +311,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             snapshot.churnProbMedianCutoff,
         )
         _uiState.update { state ->
+            val summary = ChurnClvEngine.computeCampaignSummary(
+                snapshot.customers,
+                state.campaignStatuses,
+                newAssumptions.expectedRetentionLift,
+            )
             val filtered = applyTargetFilters(
                 snapshot = snapshot,
+                statuses = state.campaignStatuses,
                 query = state.searchQuery,
                 quadrant = state.filterQuadrant,
+                contract = state.filterContract,
+                campaignStatus = state.filterCampaignStatus,
                 topSliceOnly = state.topTargetSliceOnly,
                 sort = state.sortOption,
             )
             state.copy(
                 assumptions = newAssumptions,
                 snapshot = snapshot,
+                campaignSummary = summary,
                 filteredTargets = filtered,
                 customScoredCustomer = customScored,
+            )
+        }
+        viewModelScope.launch {
+            repository.persistAssumptions(
+                newAssumptions.targetFraction,
+                newAssumptions.retentionDiscountRate,
+                newAssumptions.expectedRetentionLift,
             )
         }
     }
@@ -175,7 +349,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (a.currencySymbol == "$") {
                 a.copy(
                     currencySymbol = "₹",
-                    currencyMultiplier = if (dataset == DatasetType.TELCO) 84.0 else 1.0,
+                    currencyMultiplier = if (dataset != DatasetType.KKBOX) 84.0 else 1.0,
                 )
             } else {
                 a.copy(
@@ -198,7 +372,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { state ->
             val snap = state.snapshot
             val filtered = if (snap == null) emptyList() else applyTargetFilters(
-                snap, query, state.filterQuadrant, state.topTargetSliceOnly, state.sortOption
+                snap, state.campaignStatuses, query, state.filterQuadrant,
+                state.filterContract, state.filterCampaignStatus, state.topTargetSliceOnly, state.sortOption,
             )
             state.copy(searchQuery = query, filteredTargets = filtered)
         }
@@ -209,9 +384,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val next = if (state.filterQuadrant == quadrant) null else quadrant
             val snap = state.snapshot
             val filtered = if (snap == null) emptyList() else applyTargetFilters(
-                snap, state.searchQuery, next, state.topTargetSliceOnly, state.sortOption
+                snap, state.campaignStatuses, state.searchQuery, next,
+                state.filterContract, state.filterCampaignStatus, state.topTargetSliceOnly, state.sortOption,
             )
             state.copy(filterQuadrant = next, filteredTargets = filtered)
+        }
+    }
+
+    fun updateFilterContract(contract: String?) {
+        _uiState.update { state ->
+            val next = if (state.filterContract == contract) null else contract
+            val snap = state.snapshot
+            val filtered = if (snap == null) emptyList() else applyTargetFilters(
+                snap, state.campaignStatuses, state.searchQuery, state.filterQuadrant,
+                next, state.filterCampaignStatus, state.topTargetSliceOnly, state.sortOption,
+            )
+            state.copy(filterContract = next, filteredTargets = filtered)
+        }
+    }
+
+    fun updateFilterCampaignStatus(status: CampaignStatus?) {
+        _uiState.update { state ->
+            val next = if (state.filterCampaignStatus == status) null else status
+            val snap = state.snapshot
+            val filtered = if (snap == null) emptyList() else applyTargetFilters(
+                snap, state.campaignStatuses, state.searchQuery, state.filterQuadrant,
+                state.filterContract, next, state.topTargetSliceOnly, state.sortOption,
+            )
+            state.copy(filterCampaignStatus = next, filteredTargets = filtered)
         }
     }
 
@@ -220,7 +420,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val next = !state.topTargetSliceOnly
             val snap = state.snapshot
             val filtered = if (snap == null) emptyList() else applyTargetFilters(
-                snap, state.searchQuery, state.filterQuadrant, next, state.sortOption
+                snap, state.campaignStatuses, state.searchQuery, state.filterQuadrant,
+                state.filterContract, state.filterCampaignStatus, next, state.sortOption,
             )
             state.copy(topTargetSliceOnly = next, filteredTargets = filtered)
         }
@@ -230,9 +431,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { state ->
             val snap = state.snapshot
             val filtered = if (snap == null) emptyList() else applyTargetFilters(
-                snap, state.searchQuery, state.filterQuadrant, state.topTargetSliceOnly, sort
+                snap, state.campaignStatuses, state.searchQuery, state.filterQuadrant,
+                state.filterContract, state.filterCampaignStatus, state.topTargetSliceOnly, sort,
             )
             state.copy(sortOption = sort, filteredTargets = filtered)
+        }
+    }
+
+    fun updateCampaignStatus(customerId: String, status: CampaignStatus) {
+        val datasetKey = _uiState.value.selectedDataset.name
+        viewModelScope.launch {
+            repository.updateCampaignStatus(datasetKey, customerId, status)
+        }
+    }
+
+    fun clearCampaignTracker() {
+        val datasetKey = _uiState.value.selectedDataset.name
+        viewModelScope.launch {
+            repository.clearCampaignStatuses(datasetKey)
+            _uiState.update { it.copy(snackbarMessage = "Campaign tracker cleared for ${_uiState.value.selectedDataset.shortLabel}") }
+        }
+    }
+
+    fun saveCurrentRunSnapshot() {
+        val snap = _uiState.value.snapshot ?: return
+        viewModelScope.launch {
+            repository.saveAnalysisRun(snap)
+            _uiState.update { it.copy(snackbarMessage = "Scenario saved to Room history") }
+        }
+    }
+
+    fun deleteSavedRun(id: Long) {
+        viewModelScope.launch {
+            repository.deleteSavedRun(id)
         }
     }
 
@@ -287,8 +518,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(customScenario = updated, customScoredCustomer = scored) }
     }
 
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { repository.setThemeMode(mode) }
+    }
+
+    fun setDynamicColor(enabled: Boolean) {
+        viewModelScope.launch { repository.setDynamicColor(enabled) }
+    }
+
+    fun completeOnboarding() {
+        viewModelScope.launch { repository.setOnboardingCompleted(true) }
+    }
+
+    fun replayOnboarding() {
+        viewModelScope.launch { repository.setOnboardingCompleted(false) }
+    }
+
+    fun clearSnackbar() {
+        _uiState.update { it.copy(snackbarMessage = null) }
+    }
+
+    fun exportFilteredTargetsCsv(onReady: (Uri) -> Unit) {
+        val state = _uiState.value
+        val snap = state.snapshot ?: return
+        val rows = state.filteredTargets.ifEmpty { snap.customers.take(snap.currentTargetMetrics.accounts) }
+        viewModelScope.launch {
+            runCatching {
+                repository.exportTargetListCsv(
+                    customers = rows,
+                    statuses = state.campaignStatuses,
+                    currencySymbol = snap.assumptions.currencySymbol,
+                    datasetLabel = snap.datasetLabel,
+                )
+            }.onSuccess(onReady)
+                .onFailure { e ->
+                    _uiState.update { it.copy(snackbarMessage = "CSV export failed: ${e.message}") }
+                }
+        }
+    }
+
+    fun exportExecutivePdf(onReady: (Uri) -> Unit) {
+        val state = _uiState.value
+        val snap = state.snapshot ?: return
+        viewModelScope.launch {
+            runCatching {
+                repository.exportExecutivePdf(snap, state.campaignSummary)
+            }.onSuccess(onReady)
+                .onFailure { e ->
+                    _uiState.update { it.copy(snackbarMessage = "PDF export failed: ${e.message}") }
+                }
+        }
+    }
+
     fun buildExecutiveReportText(): String {
-        val snap = _uiState.value.snapshot ?: return ""
+        val state = _uiState.value
+        val snap = state.snapshot ?: return ""
         val sym = snap.assumptions.currencySymbol
         val t = snap.currentTargetMetrics
         val opt = snap.optimalTargetPoint
@@ -296,20 +580,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         return buildString {
             appendLine("=== CLV & CHURN PREVENTION EXECUTIVE BRIEF ===")
-            appendLine("Dataset: ${snap.dataset.displayName} (${Formatters.formatCount(snap.totalAccounts)} accounts)")
-            appendLine("Model: ${snap.ablationHybrid.modelName} | ROC-AUC: ${Formatters.formatDecimal(snap.ablationHybrid.rocAuc, 4)} | PR-AUC: ${Formatters.formatDecimal(snap.ablationHybrid.prAuc, 4)}")
+            appendLine("Dataset: ${snap.datasetLabel} (${Formatters.formatCount(snap.totalAccounts)} accounts)")
+            appendLine("Model: ${snap.modelMetadata.sourceLabel}")
+            appendLine("Metrics: ROC-AUC ${Formatters.formatDecimal(snap.ablationHybrid.rocAuc, 4)} | PR-AUC ${Formatters.formatDecimal(snap.ablationHybrid.prAuc, 4)}")
             appendLine()
             appendLine("--- PORTFOLIO EXPOSURE ---")
             appendLine("Total 12-Month CLV: ${Formatters.formatCurrency(snap.totalPortfolioClv12m, sym, compact = true)}")
             appendLine("Total Revenue at Risk: ${Formatters.formatCurrency(snap.totalPortfolioRevenueAtRisk, sym, compact = true)}")
             appendLine()
-            appendLine("--- RETENTION CAMPAIGN ROI (${Formatters.roundPercentInt(snap.assumptions.targetFraction)}% TARGET DEPTH) ---")
+            appendLine("--- RETENTION CAMPAIGN ROI (${Formatters.roundPercentInt(snap.assumptions.targetFraction)}% • ${snap.assumptions.targetSegmentScope.label}) ---")
             appendLine("Target Accounts: ${Formatters.formatCount(t.accounts)}")
             appendLine("Expected Revenue at Risk: ${Formatters.formatCurrency(t.expectedRevenueAtRisk, sym)}")
             appendLine("Retention Discount Cost (${Formatters.roundPercentInt(snap.assumptions.retentionDiscountRate)}%): ${Formatters.formatCurrency(t.discountCost, sym)}")
             appendLine("Gross Revenue Saved (${Formatters.roundPercentInt(snap.assumptions.expectedRetentionLift)}% lift): ${Formatters.formatCurrency(t.grossRevenueSaved, sym)}")
-            appendLine("NET REVENUE SAVED: ${Formatters.formatCurrency(t.netRevenueSaved, sym)}")
+            appendLine("NET REVENUE SAVED: ${Formatters.formatCurrency(t.netRevenueSaved, sym)} (ROI ${Formatters.formatDecimal(t.roiPercent, 0)}%)")
             appendLine("Optimal Targeting Depth: ${opt.targetPct.toInt()}% (Peak Net Saved: ${Formatters.formatCurrency(opt.netRevenueSaved, sym)})")
+            if (state.campaignSummary.totalTracked > 0) {
+                val obs = state.campaignSummary.observedSaveRate?.let { Formatters.formatPercent(it) } ?: "Pending"
+                appendLine()
+                appendLine("--- CAMPAIGN TRACKER ---")
+                appendLine("Contacted: ${state.campaignSummary.contactedCount} | Retained: ${state.campaignSummary.retainedCount} | Lost: ${state.campaignSummary.lostCount}")
+                appendLine("Observed Save Rate: $obs vs Predicted Lift ${Formatters.roundPercentInt(state.campaignSummary.predictedLift)}%")
+            }
             appendLine()
             appendLine("--- TOP 5 PRIORITY ACCOUNTS ---")
             top5.forEachIndexed { idx, c ->
@@ -320,8 +612,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun applyTargetFilters(
         snapshot: AnalyticsSnapshot,
+        statuses: Map<String, CampaignStatus>,
         query: String,
         quadrant: ChurnQuadrant?,
+        contract: String?,
+        campaignStatus: CampaignStatus?,
         topSliceOnly: Boolean,
         sort: TargetSortOption,
     ): List<CustomerRecord> {
@@ -333,11 +628,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val trimmed = query.trim().lowercase()
         val filtered = base.filter { c ->
             val matchesQuad = quadrant == null || c.quadrant == quadrant
+            val matchesContract = contract == null || c.contractType.contains(contract, ignoreCase = true)
+            val actualStatus = statuses[c.id] ?: CampaignStatus.UNCONTACTED
+            val matchesStatus = campaignStatus == null || actualStatus == campaignStatus
             val matchesQuery = trimmed.isEmpty() ||
                 c.id.lowercase().contains(trimmed) ||
                 c.contractType.lowercase().contains(trimmed) ||
                 c.paymentMethod.lowercase().contains(trimmed)
-            matchesQuad && matchesQuery
+            matchesQuad && matchesContract && matchesStatus && matchesQuery
         }
         return when (sort) {
             TargetSortOption.REVENUE_AT_RISK -> filtered.sortedByDescending { it.expectedRevenueAtRisk }
