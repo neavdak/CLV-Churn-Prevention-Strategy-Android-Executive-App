@@ -4,8 +4,8 @@
 
 **Turn 12-Month Customer Lifetime Value (BG/NBD + Gamma-Gamma) and Trained Churn Predictions into Interactive Retention ROI Decisions on Android.**
 
-[![Android CI](https://github.com/neavdak/mbaanalysis/actions/workflows/android-ci.yml/badge.svg)](https://github.com/neavdak/mbaanalysis/actions/workflows/android-ci.yml)
-[![Release APK](https://img.shields.io/github/v/release/neavdak/mbaanalysis?label=Download%20APK&color=059669)](https://github.com/neavdak/mbaanalysis/releases/latest)
+[![Android CI](https://github.com/neavdak/CLV-Churn-Prevention-Strategy-Android-Executive-App/actions/workflows/android-ci.yml/badge.svg)](https://github.com/neavdak/CLV-Churn-Prevention-Strategy-Android-Executive-App/actions/workflows/android-ci.yml)
+[![Release APK](https://img.shields.io/github/v/release/neavdak/CLV-Churn-Prevention-Strategy-Android-Executive-App?label=Download%20APK&color=059669)](https://github.com/neavdak/CLV-Churn-Prevention-Strategy-Android-Executive-App/releases/latest)
 [![Kotlin](https://img.shields.io/badge/Kotlin-AGP%209.5.3-7F52FF?logo=kotlin&logoColor=white)](https://kotlinlang.org/)
 [![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285F4?logo=jetpackcompose&logoColor=white)](https://developer.android.com/jetpack/compose)
 [![Hilt + Room](https://img.shields.io/badge/Architecture-Hilt%20%2B%20Room%20%2B%20DataStore-0D9488)](#project-architecture)
@@ -149,11 +149,11 @@ app/src/main/
 ## 🚀 Getting Started
 
 ### Download Prebuilt APK
-Grab the latest installable APK directly from [**GitHub Releases**](https://github.com/neavdak/mbaanalysis/releases/latest).
+Grab the latest installable APK directly from [**GitHub Releases**](https://github.com/neavdak/CLV-Churn-Prevention-Strategy-Android-Executive-App/releases/latest).
 
 ### Build from Source
 ```bash
-git clone https://github.com/neavdak/mbaanalysis.git
+git clone https://github.com/neavdak/CLV-Churn-Prevention-Strategy-Android-Executive-App.git
 cd mbaanalysis
 ./gradlew :app:assembleDebug
 ```
