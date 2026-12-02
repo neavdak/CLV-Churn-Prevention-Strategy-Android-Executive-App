@@ -50,12 +50,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mbaanalysis.engine.Formatters
+import com.example.mbaanalysis.model.CalibrationBin
 import com.example.mbaanalysis.model.ChurnQuadrant
 import com.example.mbaanalysis.model.CustomerRecord
+import com.example.mbaanalysis.model.GainLiftPoint
 import com.example.mbaanalysis.model.GlobalShapDriver
 import com.example.mbaanalysis.model.ModelAblationMetrics
 import com.example.mbaanalysis.model.RoiDepthPoint
 import com.example.mbaanalysis.model.ShapFeatureImpact
+import com.example.mbaanalysis.model.SurvivalCurveSeries
 import com.example.mbaanalysis.model.TemporalHeatmapData
 import com.example.mbaanalysis.ui.theme.ExecutiveColors
 import com.example.mbaanalysis.ui.theme.accentColor
@@ -847,6 +850,256 @@ fun CustomerTimelineChart(
             Text("D-29", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text("Drag or tap timeline to scrub", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text("D-0 (Now)", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+fun GainLiftCurveChart(
+    points: List<GainLiftPoint>,
+    liftAtTop10: Double,
+    modifier: Modifier = Modifier,
+) {
+    if (points.size < 2) return
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val animProgress = remember(points) { Animatable(0f) }
+    LaunchedEffect(points) {
+        animProgress.snapTo(0f)
+        animProgress.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
+    }
+
+    val top20Capture = points.firstOrNull { it.populationPct >= 0.19f }?.capturedChurnPct ?: 0f
+
+    Column(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            LegendDot("Model Cumulative Gain", ExecutiveColors.IndigoBright)
+            LegendDot("Random Targeting (1.0×)", gridColor)
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Top 10% Lift: ${Formatters.formatDecimal(liftAtTop10, 2)}×  •  Top 20% captures ${Formatters.formatPercent(top20Capture.toDouble())} of all churners",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = ExecutiveColors.Emerald,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(175.dp),
+        ) {
+            val leftPad = 14f
+            val bottomPad = 14f
+            val w = size.width - leftPad * 2f
+            val h = size.height - bottomPad * 2f
+
+            // Grid lines
+            for (g in 1..4) {
+                val y = bottomPad + h * (1f - g / 4f)
+                drawLine(gridColor.copy(alpha = 0.45f), Offset(leftPad, y), Offset(leftPad + w, y), 1.5f)
+            }
+            // Random diagonal
+            drawLine(
+                color = gridColor,
+                start = Offset(leftPad, bottomPad + h),
+                end = Offset(leftPad + w, bottomPad),
+                strokeWidth = 3f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
+            )
+
+            val p = animProgress.value
+            val linePath = Path()
+            val fillPath = Path()
+            points.forEachIndexed { idx, pt ->
+                val x = leftPad + pt.populationPct.coerceIn(0f, 1f) * w
+                val y = bottomPad + h - (pt.capturedChurnPct.coerceIn(0f, 1f) * p) * h
+                if (idx == 0) {
+                    linePath.moveTo(x, y)
+                    fillPath.moveTo(x, bottomPad + h)
+                    fillPath.lineTo(x, y)
+                } else {
+                    linePath.lineTo(x, y)
+                    fillPath.lineTo(x, y)
+                }
+            }
+            fillPath.lineTo(leftPad + w, bottomPad + h)
+            fillPath.close()
+
+            drawPath(
+                path = fillPath,
+                brush = Brush.verticalGradient(
+                    listOf(ExecutiveColors.IndigoBright.copy(alpha = 0.24f), Color.Transparent),
+                ),
+            )
+            drawPath(
+                path = linePath,
+                color = ExecutiveColors.IndigoBright,
+                style = Stroke(width = 5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+            // Highlight top-10% dot
+            points.getOrNull(1)?.let { pt10 ->
+                val x10 = leftPad + pt10.populationPct * w
+                val y10 = bottomPad + h - (pt10.capturedChurnPct * p) * h
+                drawCircle(ExecutiveColors.Emerald, radius = 8f, center = Offset(x10, y10))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("0% Population", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Deciles Ranked by Risk", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("100%", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+fun CalibrationReliabilityChart(
+    bins: List<CalibrationBin>,
+    ece: Double,
+    brierScore: Double,
+    modifier: Modifier = Modifier,
+) {
+    if (bins.isEmpty()) return
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val animProgress = remember(bins) { Animatable(0f) }
+    LaunchedEffect(bins) {
+        animProgress.snapTo(0f)
+        animProgress.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
+    }
+
+    Column(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            LegendDot("Observed vs. Predicted", ExecutiveColors.Teal)
+            LegendDot("Perfect Calibration", gridColor)
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Expected Calibration Error (ECE): ${Formatters.formatDecimal(ece, 4)}  •  Brier Score: ${Formatters.formatDecimal(brierScore, 4)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(170.dp),
+        ) {
+            val pad = 16f
+            val w = size.width - pad * 2f
+            val h = size.height - pad * 2f
+
+            // Reference perfect calibration line y = x
+            drawLine(
+                color = gridColor,
+                start = Offset(pad, pad + h),
+                end = Offset(pad + w, pad),
+                strokeWidth = 3f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f),
+            )
+
+            val p = animProgress.value
+            val path = Path()
+            bins.forEachIndexed { i, bin ->
+                val x = pad + bin.meanPredictedProb.coerceIn(0f, 1f) * w
+                val y = pad + h - (bin.actualChurnRate.coerceIn(0f, 1f) * p) * h
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(
+                path = path,
+                color = ExecutiveColors.Teal,
+                style = Stroke(width = 4.5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+            val maxCnt = bins.maxOfOrNull { it.count }?.coerceAtLeast(1) ?: 1
+            bins.forEach { bin ->
+                val x = pad + bin.meanPredictedProb.coerceIn(0f, 1f) * w
+                val y = pad + h - (bin.actualChurnRate.coerceIn(0f, 1f) * p) * h
+                val r = 5f + (bin.count.toFloat() / maxCnt) * 6f
+                drawCircle(ExecutiveColors.Teal.copy(alpha = 0.85f), radius = r, center = Offset(x, y))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("0% Pred", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Predicted Churn Probability →", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("100% Pred", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+fun CohortSurvivalCurveChart(
+    series: List<SurvivalCurveSeries>,
+    modifier: Modifier = Modifier,
+) {
+    if (series.isEmpty()) return
+    val palette = listOf(ExecutiveColors.Crimson, ExecutiveColors.Amber, ExecutiveColors.Emerald, ExecutiveColors.IndigoBright)
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val animProgress = remember(series) { Animatable(0f) }
+    LaunchedEffect(series) {
+        animProgress.snapTo(0f)
+        animProgress.animateTo(1f, tween(560, easing = FastOutSlowInEasing))
+    }
+
+    Column(modifier = modifier) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            series.forEachIndexed { idx, s ->
+                LegendDot("${s.label} (${s.accountCount})", palette[idx % palette.size])
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(175.dp),
+        ) {
+            val pad = 14f
+            val w = size.width - pad * 2f
+            val h = size.height - pad * 2f
+
+            for (g in 0..4) {
+                val y = pad + h * (g / 4f)
+                drawLine(gridColor.copy(alpha = 0.45f), Offset(pad, y), Offset(pad + w, y), 1.5f)
+            }
+
+            val p = animProgress.value
+            val maxMonth = 72f
+            series.forEachIndexed { idx, s ->
+                val color = palette[idx % palette.size]
+                val path = Path()
+                s.points.forEachIndexed { i, pt ->
+                    val x = pad + (pt.tenureMonth / maxMonth).coerceIn(0f, 1f) * w
+                    val targetY = pad + h * (1f - pt.survivalRate.coerceIn(0f, 1f))
+                    val y = pad + (targetY - pad) * p
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(
+                    path = path,
+                    color = color,
+                    style = Stroke(width = 4.5f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text("Month 0", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Month 24", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Month 48", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Month 72", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

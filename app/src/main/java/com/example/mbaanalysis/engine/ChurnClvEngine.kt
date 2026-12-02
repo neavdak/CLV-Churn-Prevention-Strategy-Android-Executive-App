@@ -2,18 +2,25 @@ package com.example.mbaanalysis.engine
 
 import com.example.mbaanalysis.model.AnalyticsSnapshot
 import com.example.mbaanalysis.model.BusinessAssumptions
+import com.example.mbaanalysis.model.CalibrationBin
 import com.example.mbaanalysis.model.CampaignStatus
 import com.example.mbaanalysis.model.CampaignSummary
 import com.example.mbaanalysis.model.ChurnQuadrant
+import com.example.mbaanalysis.model.ContractCounterfactual
+import com.example.mbaanalysis.model.CsvColumnMapping
+import com.example.mbaanalysis.model.CsvPreviewData
 import com.example.mbaanalysis.model.CustomScenarioInput
 import com.example.mbaanalysis.model.CustomerRecord
 import com.example.mbaanalysis.model.DatasetType
+import com.example.mbaanalysis.model.GainLiftPoint
 import com.example.mbaanalysis.model.GlobalShapDriver
 import com.example.mbaanalysis.model.ModelAblationMetrics
 import com.example.mbaanalysis.model.ModelMetadata
 import com.example.mbaanalysis.model.QuadrantSummary
 import com.example.mbaanalysis.model.RoiDepthPoint
 import com.example.mbaanalysis.model.ShapFeatureImpact
+import com.example.mbaanalysis.model.SurvivalCurveSeries
+import com.example.mbaanalysis.model.SurvivalPoint
 import com.example.mbaanalysis.model.TargetSegmentScope
 import com.example.mbaanalysis.model.TemporalHeatmapData
 import com.example.mbaanalysis.model.WhatIfIntervention
@@ -73,21 +80,56 @@ object ChurnClvEngine {
     }
 
     /**
-     * Loads any user-supplied CSV file:
+     * Inspects the headers and first 3 sample rows of a user CSV file so the
+     * Interactive CSV Column Mapper UI can let the user confirm or remap columns.
+     */
+    fun previewCsv(fileName: String, csvText: String): CsvPreviewData {
+        val lines = csvText.lineSequence().filter { it.isNotBlank() }.toList()
+        if (lines.isEmpty()) throw IllegalArgumentException("The CSV file is empty.")
+        val headers = splitCsvLine(lines.first()).map { it.trim().removePrefix("\uFEFF") }
+        val lowerToOriginal = headers.associateBy { it.lowercase(Locale.US) }
+
+        fun detect(vararg aliases: String): String? = aliases.firstNotNullOfOrNull { lowerToOriginal[it] }
+
+        val auto = CsvColumnMapping(
+            idColumn = detect("customerid", "customer_id", "msno", "account_id", "id", "user_id") ?: headers.firstOrNull(),
+            tenureColumn = detect("tenure", "tenure_months", "months_active", "age_months"),
+            monthlySpendColumn = detect("monthlycharges", "monthly_charges", "mrr", "monthly_spend", "spend", "plan_price", "amount"),
+            contractColumn = detect("contract", "contract_type", "billing_cycle", "subscription_type"),
+            paymentColumn = detect("paymentmethod", "payment_method", "payment"),
+            churnColumn = detect("churn", "is_churn", "churned", "label", "target"),
+            precomputedProbColumn = detect("calibrated_churn_prob", "churn_prob", "churn_probability", "pred_churn_prob", "probability"),
+            precomputedClvColumn = detect("predicted_clv_12m", "clv_12m", "clv", "predicted_clv"),
+        )
+        val samples = lines.drop(1).take(3).map { splitCsvLine(it).map { cell -> cell.trim() } }
+        return CsvPreviewData(
+            fileName = fileName.ifBlank { "Imported CSV" },
+            rawCsvText = csvText,
+            headers = headers,
+            sampleRows = samples,
+            totalRowEstimate = max(0, lines.size - 1),
+            autoMapping = auto,
+        )
+    }
+
+    /**
+     * Loads any user-supplied CSV file with optional explicit [columnMapping]:
      * - Full IBM Telco schema
-     * - Precomputed DGX pipeline predictions CSV (with `calibrated_churn_prob` / `churn_prob` & `predicted_clv_12m` / `clv`)
-     * - Generic CRM / SaaS CSV (flexible column names for ID, tenure, monthly spend, contract, payment, churn)
+     * - Precomputed DGX pipeline predictions CSV (`calibrated_churn_prob` & `predicted_clv_12m`)
+     * - Generic CRM / SaaS CSV (custom column headers mapped interactively)
      */
     fun loadCustomCsvCohort(
         datasetName: String,
         csvStream: InputStream,
         trainedModel: TrainedModelScorer? = null,
+        columnMapping: CsvColumnMapping? = null,
     ): ScoredCohort {
         return parseCsvCohort(
             csvStream = csvStream,
             datasetType = DatasetType.CUSTOM_CSV,
             datasetLabel = datasetName.ifBlank { "Imported CSV" },
             trainedModel = trainedModel,
+            columnMapping = columnMapping,
         )
     }
 
@@ -96,6 +138,7 @@ object ChurnClvEngine {
         datasetType: DatasetType,
         datasetLabel: String,
         trainedModel: TrainedModelScorer?,
+        columnMapping: CsvColumnMapping? = null,
     ): ScoredCohort {
         val rawRows = mutableListOf<TelcoRawRow>()
         var hasPrecomputedProbs = false
@@ -107,31 +150,36 @@ object ChurnClvEngine {
             val headers = splitCsvLine(headerLine).map { it.trim().removePrefix("\uFEFF") }
             val lowerMap = headers.withIndex().associate { it.value.lowercase(Locale.US) to it.index }
 
-            fun findCol(vararg aliases: String): Int? = aliases.firstNotNullOfOrNull { lowerMap[it] }
+            fun findCol(overrideName: String?, vararg aliases: String): Int? {
+                if (!overrideName.isNullOrBlank()) {
+                    lowerMap[overrideName.lowercase(Locale.US)]?.let { return it }
+                }
+                return aliases.firstNotNullOfOrNull { lowerMap[it] }
+            }
 
-            val idIdx = findCol("customerid", "customer_id", "msno", "account_id", "id", "user_id") ?: 0
-            val genderIdx = findCol("gender", "sex")
-            val seniorIdx = findCol("seniorcitizen", "senior_citizen", "is_senior")
-            val partnerIdx = findCol("partner", "has_partner")
-            val depIdx = findCol("dependents", "has_dependents")
-            val tenureIdx = findCol("tenure", "tenure_months", "months_active", "age_months")
-            val phoneIdx = findCol("phoneservice", "phone_service")
-            val multiIdx = findCol("multiplelines", "multiple_lines")
-            val inetIdx = findCol("internetservice", "internet_service", "plan_tier", "tier", "plan")
-            val secIdx = findCol("onlinesecurity", "online_security", "security")
-            val backupIdx = findCol("onlinebackup", "online_backup")
-            val devIdx = findCol("deviceprotection", "device_protection")
-            val supIdx = findCol("techsupport", "tech_support", "support")
-            val tvIdx = findCol("streamingtv", "streaming_tv")
-            val movIdx = findCol("streamingmovies", "streaming_movies")
-            val contractIdx = findCol("contract", "contract_type", "billing_cycle", "subscription_type")
-            val paperlessIdx = findCol("paperlessbilling", "paperless_billing", "auto_renew", "is_auto_renew")
-            val paymentIdx = findCol("paymentmethod", "payment_method", "payment")
-            val monthlyIdx = findCol("monthlycharges", "monthly_charges", "mrr", "monthly_spend", "spend", "plan_price", "amount")
-            val totalIdx = findCol("totalcharges", "total_charges", "total_spend", "ltv_actual")
-            val churnIdx = findCol("churn", "is_churn", "churned", "label", "target")
-            val preProbIdx = findCol("calibrated_churn_prob", "churn_prob", "churn_probability", "pred_churn_prob", "probability")
-            val preClvIdx = findCol("predicted_clv_12m", "clv_12m", "clv", "predicted_clv")
+            val idIdx = findCol(columnMapping?.idColumn, "customerid", "customer_id", "msno", "account_id", "id", "user_id") ?: 0
+            val genderIdx = findCol(null, "gender", "sex")
+            val seniorIdx = findCol(null, "seniorcitizen", "senior_citizen", "is_senior")
+            val partnerIdx = findCol(null, "partner", "has_partner")
+            val depIdx = findCol(null, "dependents", "has_dependents")
+            val tenureIdx = findCol(columnMapping?.tenureColumn, "tenure", "tenure_months", "months_active", "age_months")
+            val phoneIdx = findCol(null, "phoneservice", "phone_service")
+            val multiIdx = findCol(null, "multiplelines", "multiple_lines")
+            val inetIdx = findCol(null, "internetservice", "internet_service", "plan_tier", "tier", "plan")
+            val secIdx = findCol(null, "onlinesecurity", "online_security", "security")
+            val backupIdx = findCol(null, "onlinebackup", "online_backup")
+            val devIdx = findCol(null, "deviceprotection", "device_protection")
+            val supIdx = findCol(null, "techsupport", "tech_support", "support")
+            val tvIdx = findCol(null, "streamingtv", "streaming_tv")
+            val movIdx = findCol(null, "streamingmovies", "streaming_movies")
+            val contractIdx = findCol(columnMapping?.contractColumn, "contract", "contract_type", "billing_cycle", "subscription_type")
+            val paperlessIdx = findCol(null, "paperlessbilling", "paperless_billing", "auto_renew", "is_auto_renew")
+            val paymentIdx = findCol(columnMapping?.paymentColumn, "paymentmethod", "payment_method", "payment")
+            val monthlyIdx = findCol(columnMapping?.monthlySpendColumn, "monthlycharges", "monthly_charges", "mrr", "monthly_spend", "spend", "plan_price", "amount")
+            val totalIdx = findCol(null, "totalcharges", "total_charges", "total_spend", "ltv_actual")
+            val churnIdx = findCol(columnMapping?.churnColumn, "churn", "is_churn", "churned", "label", "target")
+            val preProbIdx = findCol(columnMapping?.precomputedProbColumn, "calibrated_churn_prob", "churn_prob", "churn_probability", "pred_churn_prob", "probability")
+            val preClvIdx = findCol(columnMapping?.precomputedClvColumn, "predicted_clv_12m", "clv_12m", "clv", "predicted_clv")
 
             if (preProbIdx != null) hasPrecomputedProbs = true
             if (preClvIdx != null) hasPrecomputedClv = true
@@ -584,6 +632,9 @@ object ChurnClvEngine {
         )
 
         val actualChurnRate = yTrue.count { it }.toDouble() / max(1, yTrue.size)
+        val (gainLiftCurve, liftAtTop10) = computeGainAndLift(yTrue, hybridProbs)
+        val (calibrationBins, ece) = computeCalibrationBins(yTrue, hybridProbs)
+        val survivalCurves = computeCohortSurvivalCurves(quadrantAssigned)
 
         return AnalyticsSnapshot(
             dataset = cohort.dataset,
@@ -607,6 +658,11 @@ object ChurnClvEngine {
             temporalHeatmap = cohort.temporalHeatmap,
             ablationBaseline = ablationBaseline,
             ablationHybrid = ablationHybrid,
+            gainLiftCurve = gainLiftCurve,
+            liftAtTop10 = liftAtTop10,
+            calibrationBins = calibrationBins,
+            expectedCalibrationError = ece,
+            survivalCurves = survivalCurves,
         )
     }
 
@@ -647,33 +703,146 @@ object ChurnClvEngine {
         intervention: WhatIfIntervention,
         clvMedianCutoff: Double,
         riskMedianCutoff: Double,
+        trainedModel: TrainedModelScorer? = null,
     ): WhatIfResult {
-        var logit = logit(customer.calibratedChurnProb)
-        var clvMultiplier = 1.0
+        val wantAnnual = intervention.upgradeToAnnualContract || intervention.contractOverride == ContractCounterfactual.ONE_YEAR
+        val wantTwoYear = intervention.contractOverride == ContractCounterfactual.TWO_YEAR
+        val effectiveContract = when {
+            wantTwoYear -> "Two year"
+            wantAnnual -> "One year"
+            else -> customer.contractType
+        }
+        val effectivePayment = if (intervention.enableAutoPay) "Automatic bank transfer" else customer.paymentMethod
+        val effectiveSecurity = customer.hasOnlineSecurity || intervention.addSecurityAndSupport || intervention.addOnlineSecurity
+        val effectiveSupport = customer.hasTechSupport || intervention.addSecurityAndSupport || intervention.addTechSupport
+        val addedServices = (if (effectiveSecurity && !customer.hasOnlineSecurity) 1 else 0) +
+            (if (effectiveSupport && !customer.hasTechSupport) 1 else 0)
 
-        if ((intervention.upgradeToAnnualContract && customer.contractType.contains("Month", ignoreCase = true)) ||
-            (intervention.upgradeToAnnualContract && customer.contractType.contains("30-Day", ignoreCase = true))
-        ) {
-            logit -= 1.18
+        var clvMultiplier = 1.0
+        if (wantTwoYear && !customer.contractType.contains("Two", true)) {
+            clvMultiplier *= 1.22
+        } else if (wantAnnual && (customer.contractType.contains("Month", true) || customer.contractType.contains("30-Day", true))) {
             clvMultiplier *= 1.14
         }
-        if (intervention.enableAutoPay && (customer.paymentMethod.contains("Electronic", ignoreCase = true) ||
-                customer.paymentMethod.contains("Mailed", ignoreCase = true) ||
-                customer.paymentMethod.contains("Manual", ignoreCase = true))
+        if (intervention.enableAutoPay && (customer.paymentMethod.contains("Electronic", true) ||
+                customer.paymentMethod.contains("Mailed", true) ||
+                customer.paymentMethod.contains("Manual", true))
         ) {
-            logit -= 0.45
             clvMultiplier *= 1.04
         }
-        if (intervention.addSecurityAndSupport) {
-            if (!customer.hasOnlineSecurity) logit -= 0.34
-            if (!customer.hasTechSupport) logit -= 0.32
-            clvMultiplier *= 1.06
-        }
-        if (intervention.applyRetentionDiscount) {
-            logit -= (0.45 + intervention.discountRate * 2.4)
+        if (addedServices > 0) {
+            clvMultiplier *= (1.0 + 0.03 * addedServices)
         }
 
-        val newProb = sigmoid(logit).coerceIn(0.01, 0.98)
+        val (newProb, simulatedShap) = if (trainedModel != null && customer.dataset != DatasetType.KKBOX) {
+            val isMtm = effectiveContract.contains("month", true)
+            val isOneYear = effectiveContract.contains("one", true) || effectiveContract.contains("1", true) || effectiveContract.contains("annual", true)
+            val isTwoYear = effectiveContract.contains("two", true) || effectiveContract.contains("2", true)
+            val isFiber = customer.internetOrPlanTier.contains("fiber", true) || customer.internetOrPlanTier.contains("premium", true)
+            val isNoInternet = customer.internetOrPlanTier.equals("No", true)
+            val isEcheck = effectivePayment.contains("electronic", true) || effectivePayment.contains("manual", true)
+            val avgMonthly = customer.totalSpend / max(1, customer.tenureMonths)
+            val effectiveMonthly = if (intervention.applyRetentionDiscount) {
+                customer.monthlySpend * (1.0 - intervention.discountRate)
+            } else {
+                customer.monthlySpend
+            }
+            val spendRatio = (effectiveMonthly / max(1.0, avgMonthly)).coerceIn(0.5, 1.8)
+            val logTenure = ln(customer.tenureMonths + 1.0)
+            val earlyMtm = if (isMtm && customer.tenureMonths <= 6) 1.0 else 0.0
+            val fiberNoSec = if (isFiber && !effectiveSecurity) 1.0 else 0.0
+            val isSenior = customer.demographicTag.contains("Senior", true)
+            val hasPartner = customer.demographicTag.contains("Partner", true)
+
+            val fullFeats = doubleArrayOf(
+                if (isMtm) 1.0 else 0.0,
+                if (isOneYear) 1.0 else 0.0,
+                if (isTwoYear) 1.0 else 0.0,
+                logTenure,
+                if (isFiber) 1.0 else 0.0,
+                if (isNoInternet) 1.0 else 0.0,
+                if (isEcheck) 1.0 else 0.0,
+                if (effectiveSecurity) 1.0 else 0.0,
+                if (effectiveSupport) 1.0 else 0.0,
+                if (!customer.autoRenewOrPaperless) 1.0 else 0.0,
+                if (isSenior) 1.0 else 0.0,
+                if (hasPartner) 1.0 else 0.0,
+                0.0,
+                (customer.activeServicesCount + addedServices).toDouble(),
+                effectiveMonthly,
+                spendRatio,
+                earlyMtm,
+                fiberNoSec,
+            )
+            val (modelProb, shapArr) = trainedModel.scoreEnsembleWithShap(fullFeats)
+            val discountBoost = if (intervention.applyRetentionDiscount) (0.35 + intervention.discountRate * 2.1) else 0.0
+            val finalProb = sigmoid(logit(modelProb) - discountBoost).coerceIn(0.01, 0.98)
+
+            val drivers = buildList {
+                add(ShapFeatureImpact("contract", "Contract Type", shapArr[0] + shapArr[1] + shapArr[2] + shapArr[16], effectiveContract))
+                add(ShapFeatureImpact("tenure", "Account Tenure", shapArr[3], "${customer.tenureMonths} mo"))
+                add(ShapFeatureImpact("internet_service", "Internet / Plan Tier", shapArr[4] + shapArr[5] + shapArr[17], customer.internetOrPlanTier))
+                add(ShapFeatureImpact("payment_method", "Payment Method", shapArr[6], effectivePayment))
+                add(ShapFeatureImpact("online_security", "Online Security", shapArr[7], if (effectiveSecurity) "Yes" else "No"))
+                add(ShapFeatureImpact("tech_support", "Tech Support", shapArr[8], if (effectiveSupport) "Yes" else "No"))
+                if (intervention.applyRetentionDiscount) {
+                    add(ShapFeatureImpact("retention_offer", "Retention Credit Offer", -discountBoost, "-${Formatters.roundPercentInt(intervention.discountRate)}%"))
+                }
+            }.sortedByDescending { abs(it.impact) }
+
+            finalProb to drivers
+        } else {
+            var lg = logit(customer.calibratedChurnProb)
+            var contractDelta = 0.0
+            var payDelta = 0.0
+            var secDelta = 0.0
+            var supDelta = 0.0
+            var discDelta = 0.0
+
+            if (wantTwoYear && !customer.contractType.contains("Two", true)) {
+                contractDelta = -1.65
+                lg += contractDelta
+            } else if (wantAnnual && (customer.contractType.contains("Month", true) || customer.contractType.contains("30-Day", true))) {
+                contractDelta = -1.18
+                lg += contractDelta
+            }
+            if (intervention.enableAutoPay && (customer.paymentMethod.contains("Electronic", true) ||
+                    customer.paymentMethod.contains("Mailed", true) ||
+                    customer.paymentMethod.contains("Manual", true))
+            ) {
+                payDelta = -0.45
+                lg += payDelta
+            }
+            if ((intervention.addSecurityAndSupport || intervention.addOnlineSecurity) && !customer.hasOnlineSecurity) {
+                secDelta = -0.34
+                lg += secDelta
+            }
+            if ((intervention.addSecurityAndSupport || intervention.addTechSupport) && !customer.hasTechSupport) {
+                supDelta = -0.32
+                lg += supDelta
+            }
+            if (intervention.applyRetentionDiscount) {
+                discDelta = -(0.45 + intervention.discountRate * 2.4)
+                lg += discDelta
+            }
+
+            val updatedDrivers = customer.topShapDrivers.map { d ->
+                when (d.feature) {
+                    "contract" -> d.copy(impact = d.impact + contractDelta, valueLabel = effectiveContract)
+                    "payment_method", "auto_renew" -> d.copy(impact = d.impact + payDelta, valueLabel = effectivePayment)
+                    "online_security" -> d.copy(impact = d.impact + secDelta, valueLabel = if (effectiveSecurity) "Yes" else "No")
+                    "tech_support" -> d.copy(impact = d.impact + supDelta, valueLabel = if (effectiveSupport) "Yes" else "No")
+                    else -> d
+                }
+            }.let { list ->
+                if (intervention.applyRetentionDiscount) {
+                    list + ShapFeatureImpact("retention_offer", "Retention Credit Offer", discDelta, "-${Formatters.roundPercentInt(intervention.discountRate)}%")
+                } else list
+            }.sortedByDescending { abs(it.impact) }
+
+            sigmoid(lg).coerceIn(0.01, 0.98) to updatedDrivers
+        }
+
         val newClv = customer.predictedClv12m * clvMultiplier
         val newRiskRev = newProb * newClv
         val discountCost = if (intervention.applyRetentionDiscount) {
@@ -697,9 +866,11 @@ object ChurnClvEngine {
             newChurnProb = newProb,
             baselineRevenueAtRisk = customer.expectedRevenueAtRisk,
             newRevenueAtRisk = newRiskRev,
+            newClv12m = newClv,
             offerDiscountCost = discountCost,
             netValueProtected = netProtected,
             newQuadrant = newQuadrant,
+            simulatedShapDrivers = simulatedShap,
         )
     }
 
@@ -850,7 +1021,7 @@ object ChurnClvEngine {
                 if (isEcheck) 1.0 else 0.0,
             )
 
-            val (modelProb, shapArr) = trainedModel.hybrid.scoreWithExactShap(fullFeats)
+            val (modelProb, shapArr) = trainedModel.scoreEnsembleWithShap(fullFeats)
             val (modelBaseProb, _) = trainedModel.baseline.scoreWithExactShap(baseFeats)
 
             rawProb = row.precomputedChurnProb ?: modelProb
@@ -1133,6 +1304,96 @@ object ChurnClvEngine {
             rocPoints = rocPoints,
             prPoints = prPoints,
         )
+    }
+
+    private fun computeGainAndLift(
+        yTrue: BooleanArray,
+        probs: DoubleArray,
+    ): Pair<List<GainLiftPoint>, Double> {
+        val n = yTrue.size
+        if (n == 0) return emptyList<GainLiftPoint>() to 1.0
+        val totalPos = yTrue.count { it }.coerceAtLeast(1)
+        val sortedIdx = (0 until n).sortedByDescending { probs[it] }
+        val points = ArrayList<GainLiftPoint>(11)
+        points.add(GainLiftPoint(0f, 0f, 1f))
+        var lift10 = 1.0
+        for (decile in 1..10) {
+            val k = max(1, ceil(n * (decile / 10.0)).toInt()).coerceAtMost(n)
+            var captured = 0
+            for (i in 0 until k) {
+                if (yTrue[sortedIdx[i]]) captured++
+            }
+            val popPct = decile / 10f
+            val capPct = captured.toFloat() / totalPos.toFloat()
+            val lift = (capPct / popPct).coerceAtLeast(0.1f)
+            if (decile == 1) lift10 = lift.toDouble()
+            points.add(GainLiftPoint(popPct, capPct, lift))
+        }
+        return points to lift10
+    }
+
+    private fun computeCalibrationBins(
+        yTrue: BooleanArray,
+        probs: DoubleArray,
+        numBins: Int = 10,
+    ): Pair<List<CalibrationBin>, Double> {
+        val n = yTrue.size
+        if (n == 0) return emptyList<CalibrationBin>() to 0.0
+        val probSums = DoubleArray(numBins)
+        val actualSums = IntArray(numBins)
+        val counts = IntArray(numBins)
+        for (i in 0 until n) {
+            val p = probs[i].coerceIn(0.0, 0.9999)
+            val b = (p * numBins).toInt().coerceIn(0, numBins - 1)
+            probSums[b] += p
+            if (yTrue[i]) actualSums[b]++
+            counts[b]++
+        }
+        val bins = ArrayList<CalibrationBin>(numBins)
+        var ece = 0.0
+        for (b in 0 until numBins) {
+            val c = counts[b]
+            if (c > 0) {
+                val meanPred = probSums[b] / c
+                val actualRate = actualSums[b].toDouble() / c
+                ece += (c.toDouble() / n) * abs(meanPred - actualRate)
+                bins.add(CalibrationBin(meanPred.toFloat(), actualRate.toFloat(), c))
+            }
+        }
+        return bins to ece
+    }
+
+    private fun computeCohortSurvivalCurves(records: List<CustomerRecord>): List<SurvivalCurveSeries> {
+        if (records.isEmpty()) return emptyList()
+        val groups = linkedMapOf(
+            "Month-to-Month" to records.filter { it.contractType.contains("month", true) || it.contractType.contains("30-day", true) },
+            "1-Year / Annual" to records.filter { it.contractType.contains("one", true) || it.contractType.contains("1", true) || it.contractType.contains("annual", true) },
+            "2-Year Contract" to records.filter { it.contractType.contains("two", true) || it.contractType.contains("2", true) },
+        ).filterValues { it.size >= 15 }
+
+        val horizons = listOf(0, 3, 6, 12, 18, 24, 36, 48, 60, 72)
+        val effectiveGroups = groups.ifEmpty { mapOf("All Accounts" to records) }
+
+        return effectiveGroups.map { (label, subset) ->
+            // Kaplan-Meier style discrete survival curve by tenure horizon
+            var survival = 1.0
+            val pts = ArrayList<SurvivalPoint>(horizons.size)
+            var prevT = -1
+            for (t in horizons) {
+                if (t == 0) {
+                    pts.add(SurvivalPoint(0, 1.0f))
+                    prevT = 0
+                } else {
+                    val atRisk = subset.count { it.tenureMonths > prevT }.coerceAtLeast(1)
+                    val events = subset.count { it.actualChurned && it.tenureMonths in (prevT + 1)..t }
+                    val stepSurv = 1.0 - (events.toDouble() / atRisk).coerceIn(0.0, 0.95)
+                    survival = (survival * stepSurv).coerceIn(0.05, 1.0)
+                    pts.add(SurvivalPoint(t, survival.toFloat()))
+                    prevT = t
+                }
+            }
+            SurvivalCurveSeries(label = label, accountCount = subset.size, points = pts)
+        }
     }
 
     private fun splitCsvLine(line: String): List<String> {

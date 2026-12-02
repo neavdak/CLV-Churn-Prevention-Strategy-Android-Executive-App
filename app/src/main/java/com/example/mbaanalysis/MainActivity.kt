@@ -1,6 +1,8 @@
 package com.example.mbaanalysis
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Analytics
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Insights
 import androidx.compose.material.icons.rounded.Science
@@ -57,10 +60,13 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.mbaanalysis.model.CampaignStatus
 import com.example.mbaanalysis.ui.MainViewModel
+import com.example.mbaanalysis.ui.screens.CopilotSheet
+import com.example.mbaanalysis.ui.screens.CsvColumnMapperSheet
 import com.example.mbaanalysis.ui.screens.CustomerDetailSheet
 import com.example.mbaanalysis.ui.screens.ExecutiveScreen
 import com.example.mbaanalysis.ui.screens.ExplainabilityScreen
@@ -70,6 +76,8 @@ import com.example.mbaanalysis.ui.screens.PipelineLabScreen
 import com.example.mbaanalysis.ui.screens.SettingsAndHistorySheet
 import com.example.mbaanalysis.ui.screens.TargetsScreen
 import com.example.mbaanalysis.ui.theme.MbaAnalysisTheme
+import com.example.mbaanalysis.worker.EXTRA_INSPECT_CUSTOMER_ID
+import com.example.mbaanalysis.worker.EXTRA_OPEN_VIP_TARGETS
 import dagger.hilt.android.AndroidEntryPoint
 
 enum class AppTab(val label: String, val icon: ImageVector) {
@@ -81,12 +89,17 @@ enum class AppTab(val label: String, val icon: ImageVector) {
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+
+    private var deepLinkVipQueue by mutableStateOf(false)
+    private var deepLinkCustomerId by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
         }
+        handleIncomingIntent(intent)
         setContent {
             val viewModel: MainViewModel = viewModel()
             val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -97,22 +110,58 @@ class MainActivity : ComponentActivity() {
                 if (state.settingsLoaded && !state.onboardingCompleted) {
                     OnboardingScreen(onFinish = viewModel::completeOnboarding)
                 } else {
-                    ClvChurnApp(viewModel = viewModel)
+                    ClvChurnApp(
+                        viewModel = viewModel,
+                        openVipQueueRequest = deepLinkVipQueue,
+                        inspectCustomerIdRequest = deepLinkCustomerId,
+                        onDeepLinkConsumed = {
+                            deepLinkVipQueue = false
+                            deepLinkCustomerId = null
+                        },
+                    )
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(EXTRA_OPEN_VIP_TARGETS, false)) {
+            deepLinkVipQueue = true
+            deepLinkCustomerId = intent.getStringExtra(EXTRA_INSPECT_CUSTOMER_ID)
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ClvChurnApp(viewModel: MainViewModel) {
+private fun ClvChurnApp(
+    viewModel: MainViewModel,
+    openVipQueueRequest: Boolean,
+    inspectCustomerIdRequest: String?,
+    onDeepLinkConsumed: () -> Unit,
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var activeTab by rememberSaveable { mutableStateOf(AppTab.EXECUTIVE) }
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showExportSheet by rememberSaveable { mutableStateOf(false) }
+    var showCopilotSheet by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
+
+    // Deep link from Glance Home Widget or Retention Alert Notification -> VIP At-Risk Queue
+    LaunchedEffect(openVipQueueRequest, state.snapshot != null) {
+        if (openVipQueueRequest && state.snapshot != null) {
+            activeTab = AppTab.TARGETS
+            viewModel.applyDeepLinkToVipQueue(inspectCustomerIdRequest)
+            onDeepLinkConsumed()
+        }
+    }
 
     LaunchedEffect(state.snackbarMessage) {
         val msg = state.snackbarMessage
@@ -126,7 +175,27 @@ private fun ClvChurnApp(viewModel: MainViewModel) {
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri != null) {
-            viewModel.importCsvFile(uri)
+            viewModel.openCsvMapperForUri(uri)
+        }
+    }
+
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            viewModel.triggerImmediateTestAlert()
+        }
+    }
+
+    fun requestNotificationPermissionIfNeeded(onGranted: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) onGranted() else notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            onGranted()
         }
     }
 
@@ -163,7 +232,7 @@ private fun ClvChurnApp(viewModel: MainViewModel) {
 
     fun exportPdf() {
         viewModel.exportExecutivePdf { uri ->
-            shareFileUri(uri, "application/pdf", "Share Executive PDF Brief")
+            shareFileUri(uri, "application/pdf", "Share Visual Executive PDF Report")
         }
     }
 
@@ -198,6 +267,9 @@ private fun ClvChurnApp(viewModel: MainViewModel) {
                         }
                     },
                     actions = {
+                        IconButton(onClick = { showCopilotSheet = true }) {
+                            Icon(Icons.Rounded.AutoAwesome, contentDescription = "Executive AI Copilot")
+                        }
                         IconButton(onClick = ::launchCsvPicker) {
                             Icon(Icons.Rounded.UploadFile, contentDescription = "Import CSV")
                         }
@@ -317,6 +389,7 @@ private fun ClvChurnApp(viewModel: MainViewModel) {
                                         onUpdateCampaignStatus = viewModel::updateCampaignStatus,
                                         onClearCampaignTracker = viewModel::clearCampaignTracker,
                                         onUpdateWhatIf = viewModel::updateWhatIfIntervention,
+                                        onSelectOutreachChannel = viewModel::generateOutreachDraft,
                                         onExportTargetsCsv = ::exportCsv,
                                     )
                                     AppTab.EXPLAIN -> ExplainabilityScreen(
@@ -350,9 +423,31 @@ private fun ClvChurnApp(viewModel: MainViewModel) {
                     intervention = state.whatIfIntervention,
                     whatIfResult = whatIfRes,
                     currencySymbol = state.assumptions.currencySymbol,
+                    outreachDraft = state.outreachDraft,
+                    isDraftingOutreach = state.isDraftingOutreach,
+                    onSelectOutreachChannel = viewModel::generateOutreachDraft,
                     onUpdateCampaignStatus = { st -> viewModel.updateCampaignStatus(inspected.id, st) },
                     onUpdateIntervention = viewModel::updateWhatIfIntervention,
                     onDismiss = viewModel::dismissCustomerInspector,
+                )
+            }
+
+            if (showCopilotSheet) {
+                CopilotSheet(
+                    messages = state.copilotMessages,
+                    isThinking = state.isCopilotThinking,
+                    nanoAvailable = state.geminiNanoAvailable,
+                    onAskQuestion = viewModel::askCopilot,
+                    onDismiss = { showCopilotSheet = false },
+                )
+            }
+
+            val csvPreview = state.pendingCsvPreview
+            if (csvPreview != null) {
+                CsvColumnMapperSheet(
+                    preview = csvPreview,
+                    onConfirmImport = viewModel::confirmMappedCsvImport,
+                    onDismiss = viewModel::dismissCsvMapper,
                 )
             }
 
@@ -360,9 +455,24 @@ private fun ClvChurnApp(viewModel: MainViewModel) {
                 SettingsAndHistorySheet(
                     themeMode = state.themeMode,
                     dynamicColor = state.dynamicColor,
+                    alertsEnabled = state.alertsEnabled,
+                    apiSyncStatus = state.apiSyncStatus,
+                    liteRtStatus = state.liteRtStatus,
                     savedRuns = state.savedRuns,
                     onSetThemeMode = viewModel::setThemeMode,
                     onSetDynamicColor = viewModel::setDynamicColor,
+                    onSetAlertsEnabled = { enabled ->
+                        if (enabled) {
+                            requestNotificationPermissionIfNeeded { viewModel.setAlertsEnabled(true) }
+                        } else {
+                            viewModel.setAlertsEnabled(false)
+                        }
+                    },
+                    onSendTestAlert = {
+                        requestNotificationPermissionIfNeeded { viewModel.triggerImmediateTestAlert() }
+                    },
+                    onTestBackendConnection = viewModel::testBackendConnection,
+                    onSyncBackendScores = viewModel::syncScoresFromBackend,
                     onReplayOnboarding = viewModel::replayOnboarding,
                     onDeleteRun = viewModel::deleteSavedRun,
                     onDismiss = { showSettingsSheet = false },

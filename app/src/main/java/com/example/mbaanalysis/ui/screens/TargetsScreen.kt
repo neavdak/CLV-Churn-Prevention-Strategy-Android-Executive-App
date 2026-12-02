@@ -52,6 +52,7 @@ import com.example.mbaanalysis.model.CampaignStatus
 import com.example.mbaanalysis.model.CampaignSummary
 import com.example.mbaanalysis.model.ChurnQuadrant
 import com.example.mbaanalysis.model.CustomerRecord
+import com.example.mbaanalysis.model.OutreachChannel
 import com.example.mbaanalysis.model.TargetSortOption
 import com.example.mbaanalysis.model.WhatIfIntervention
 import com.example.mbaanalysis.ui.MainUiState
@@ -74,6 +75,7 @@ fun TargetsScreen(
     onUpdateCampaignStatus: (String, CampaignStatus) -> Unit,
     onClearCampaignTracker: () -> Unit,
     onUpdateWhatIf: ((WhatIfIntervention) -> WhatIfIntervention) -> Unit,
+    onSelectOutreachChannel: (OutreachChannel) -> Unit = {},
     onExportTargetsCsv: () -> Unit,
 ) {
     val snap = state.snapshot ?: return
@@ -119,6 +121,9 @@ fun TargetsScreen(
                         intervention = state.whatIfIntervention,
                         whatIfResult = whatIf,
                         currencySymbol = sym,
+                        outreachDraft = state.outreachDraft,
+                        isDraftingOutreach = state.isDraftingOutreach,
+                        onSelectOutreachChannel = onSelectOutreachChannel,
                         onUpdateCampaignStatus = { st -> onUpdateCampaignStatus(inspected.id, st) },
                         onUpdateIntervention = onUpdateWhatIf,
                         modifier = Modifier

@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">CLV &amp; Churn Strategy</string>
+    <string name="widget_description">Live portfolio Revenue at Risk, VIP At-Risk count, and Campaign Save Rate</string>
+    <string name="widget_fallback_subtitle">Open app to refresh executive KPIs</string>
 </resources>

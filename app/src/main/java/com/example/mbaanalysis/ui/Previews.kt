@@ -8,7 +8,11 @@ import androidx.compose.ui.unit.dp
 import com.example.mbaanalysis.engine.ChurnClvEngine
 import com.example.mbaanalysis.model.BusinessAssumptions
 import com.example.mbaanalysis.model.CampaignStatus
+import com.example.mbaanalysis.model.ContractCounterfactual
 import com.example.mbaanalysis.model.DatasetType
+import com.example.mbaanalysis.model.LiteRtRuntimeStatus
+import com.example.mbaanalysis.model.OutreachChannel
+import com.example.mbaanalysis.model.OutreachDraft
 import com.example.mbaanalysis.model.ThemeMode
 import com.example.mbaanalysis.model.WhatIfIntervention
 import com.example.mbaanalysis.ui.screens.ExecutiveScreen
@@ -29,9 +33,14 @@ private fun buildPreviewState(): MainUiState {
         snapshot.customers[3].id to CampaignStatus.LOST,
     )
     val summary = ChurnClvEngine.computeCampaignSummary(snapshot.customers, statuses, assumptions.expectedRetentionLift)
+    val intervention = WhatIfIntervention(
+        contractOverride = ContractCounterfactual.ONE_YEAR,
+        upgradeToAnnualContract = true,
+        applyRetentionDiscount = true,
+    )
     val whatIf = ChurnClvEngine.simulateWhatIf(
         first,
-        WhatIfIntervention(upgradeToAnnualContract = true, applyRetentionDiscount = true),
+        intervention,
         snapshot.clvMedianCutoff,
         snapshot.churnProbMedianCutoff,
     )
@@ -44,8 +53,18 @@ private fun buildPreviewState(): MainUiState {
         campaignStatuses = statuses,
         campaignSummary = summary,
         inspectedCustomer = first,
-        whatIfIntervention = WhatIfIntervention(upgradeToAnnualContract = true, applyRetentionDiscount = true),
+        whatIfIntervention = intervention,
         whatIfResult = whatIf,
+        liteRtStatus = LiteRtRuntimeStatus(
+            isReady = true,
+            acceleratorLabel = "LiteRT CPU (Play Services)",
+            avgLatencyMs = 0.38,
+        ),
+        outreachDraft = OutreachDraft(
+            channel = OutreachChannel.EMAIL,
+            subject = "Exclusive 15% Loyalty Upgrade for Account ${first.id}",
+            body = "Thank you for being a valued member. We've unlocked a 15% loyalty credit + 1-year price lock.",
+        ),
     )
 }
 

@@ -10,8 +10,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.example.mbaanalysis.engine.ChurnClvEngine
 import com.example.mbaanalysis.model.BusinessAssumptions
 import com.example.mbaanalysis.model.DatasetType
+import com.example.mbaanalysis.model.LiteRtRuntimeStatus
 import com.example.mbaanalysis.ui.MainUiState
 import com.example.mbaanalysis.ui.screens.ExecutiveScreen
+import com.example.mbaanalysis.ui.screens.ExplainabilityScreen
 import com.example.mbaanalysis.ui.screens.OnboardingScreen
 import com.example.mbaanalysis.ui.theme.MbaAnalysisTheme
 import org.junit.Assert.assertTrue
@@ -73,5 +75,31 @@ class ClvChurnUiTest {
         composeRule.onNodeWithText("Import CSV").assertIsDisplayed()
         composeRule.onNodeWithText("Import CSV").performClick()
         assertTrue(importClicked)
+    }
+
+    @Test
+    fun explainabilityScreen_rendersLiteRtEngineAndShapSection() {
+        val cohort = ChurnClvEngine.generateKkboxCohort(count = 120, seed = 42)
+        val assumptions = BusinessAssumptions()
+        val snapshot = ChurnClvEngine.buildSnapshot(cohort, assumptions)
+        val state = MainUiState(
+            isLoading = false,
+            selectedDataset = DatasetType.KKBOX,
+            assumptions = assumptions,
+            snapshot = snapshot,
+            liteRtStatus = LiteRtRuntimeStatus(isReady = true, acceleratorLabel = "LiteRT CPU (Play Services)", avgLatencyMs = 0.42),
+        )
+
+        composeRule.setContent {
+            MbaAnalysisTheme {
+                ExplainabilityScreen(
+                    state = state,
+                    contentPadding = PaddingValues(0.dp),
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Active On-Device Scoring Engine").assertIsDisplayed()
+        composeRule.onNodeWithText("Top Tabular Churn Triggers (SHAP)").assertIsDisplayed()
     }
 }

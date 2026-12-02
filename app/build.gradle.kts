@@ -13,24 +13,29 @@ android {
 
     defaultConfig {
         applicationId = "com.example.mbaanalysis"
-        minSdk = 24
+        minSdk = 26
         targetSdk = 37
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 3
+        versionName = "3.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
-            optimization {
-                enable = true
-                packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
-            }
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
         }
     }
     buildFeatures {
         compose = true
+    }
+    androidResources {
+        noCompress += "tflite"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
@@ -58,6 +63,19 @@ dependencies {
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
     implementation(libs.androidx.datastore.preferences)
+
+    // Jetpack Glance Home Screen Widget & WorkManager Alerts
+    implementation(libs.androidx.glance.appwidget)
+    implementation(libs.androidx.glance.material3)
+    implementation(libs.androidx.work.runtime.ktx)
+
+    // On-Device AI (LiteRT in Google Play services + ML Kit GenAI Prompt API)
+    implementation(libs.play.services.litert)
+    implementation(libs.kotlinx.coroutines.play.services)
+    implementation(libs.mlkit.genai.prompt)
+
+    // Live FastAPI / DGX REST Connector
+    implementation(libs.okhttp)
 
     // Dependency injection (Hilt)
     implementation(libs.hilt.android)

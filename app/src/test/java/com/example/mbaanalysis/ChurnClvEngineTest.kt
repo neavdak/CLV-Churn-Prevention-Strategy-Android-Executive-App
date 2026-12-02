@@ -1,13 +1,19 @@
 package com.example.mbaanalysis
 
 import com.example.mbaanalysis.engine.ChurnClvEngine
+import com.example.mbaanalysis.engine.ExecutiveCopilotEngine
 import com.example.mbaanalysis.engine.TrainedModelScorer
 import com.example.mbaanalysis.model.BusinessAssumptions
 import com.example.mbaanalysis.model.CampaignStatus
+import com.example.mbaanalysis.model.ChurnQuadrant
+import com.example.mbaanalysis.model.ContractCounterfactual
+import com.example.mbaanalysis.model.CsvColumnMapping
 import com.example.mbaanalysis.model.CustomScenarioInput
 import com.example.mbaanalysis.model.DatasetType
+import com.example.mbaanalysis.model.OutreachChannel
 import com.example.mbaanalysis.model.TargetSegmentScope
 import com.example.mbaanalysis.model.WhatIfIntervention
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -29,6 +35,7 @@ class ChurnClvEngineTest {
         }
         assertTrue(model.metadata.isTrainedWeights)
         assertTrue(model.metadata.holdoutHybridRocAuc > 0.85)
+        assertTrue(model.metadata.mlpHoldoutRocAuc > 0.85)
 
         val cohort = loadAssetFile("telco_customer_churn.csv").inputStream().use {
             ChurnClvEngine.loadTelcoCohort(it, model)
@@ -45,6 +52,108 @@ class ChurnClvEngineTest {
         assertEquals(10, snapshot.roiCurve.size)
         assertTrue(snapshot.currentTargetMetrics.netRevenueSaved > 0.0)
         assertTrue(snapshot.globalShapDrivers.isNotEmpty())
+    }
+
+    @Test
+    fun mlpTfliteArtifact_hasValidFlatBufferHeaderAndMatchesKotlinMlpFallback() {
+        val tfliteFile = loadAssetFile("telco_mlp_churn.tflite")
+        val bytes = tfliteFile.readBytes()
+        assertTrue("TFLite file should be > 1000 bytes", bytes.size > 1000)
+        val magic = String(bytes.copyOfRange(4, 8), Charsets.US_ASCII)
+        assertEquals("TFL3", magic)
+
+        val model = loadAssetFile("telco_trained_model.json").inputStream().use {
+            TrainedModelScorer.fromJsonStream(it)
+        }
+        val mlp = model.mlpFallback
+        assertNotNull("MLP fallback weights should parse from telco_trained_model.json", mlp)
+        val computed = mlp!!.inferNormalized(mlp.referenceInput)
+        assertEquals(mlp.referenceProb.toDouble(), computed, 1e-3)
+    }
+
+    @Test
+    fun gainLiftCalibrationAndSurvival_computedAccuratelyOnTelcoCohort() {
+        val model = loadAssetFile("telco_trained_model.json").inputStream().use {
+            TrainedModelScorer.fromJsonStream(it)
+        }
+        val cohort = loadAssetFile("telco_customer_churn.csv").inputStream().use {
+            ChurnClvEngine.loadTelcoCohort(it, model)
+        }
+        val snapshot = ChurnClvEngine.buildSnapshot(cohort, BusinessAssumptions())
+
+        assertEquals(11, snapshot.gainLiftCurve.size)
+        assertTrue("Expected Lift@Top10% > 2.0, got ${snapshot.liftAtTop10}", snapshot.liftAtTop10 > 2.0)
+        assertTrue(snapshot.calibrationBins.size >= 5)
+        assertTrue("Expected ECE < 0.12, got ${snapshot.expectedCalibrationError}", snapshot.expectedCalibrationError < 0.12)
+        assertEquals(3, snapshot.survivalCurves.size)
+        val mtmEnd = snapshot.survivalCurves.first { it.label.contains("Month") }.points.last().survivalRate
+        val twoYrEnd = snapshot.survivalCurves.first { it.label.contains("2-Year") }.points.last().survivalRate
+        assertTrue("2-Year survival ($twoYrEnd) should exceed Month-to-Month survival ($mtmEnd)", twoYrEnd > mtmEnd)
+    }
+
+    @Test
+    fun counterfactualSimulator_recalculatesShapAndLowersRisk() {
+        val model = loadAssetFile("telco_trained_model.json").inputStream().use {
+            TrainedModelScorer.fromJsonStream(it)
+        }
+        val cohort = loadAssetFile("telco_customer_churn.csv").inputStream().use {
+            ChurnClvEngine.loadTelcoCohort(it, model)
+        }
+        val snapshot = ChurnClvEngine.buildSnapshot(cohort, BusinessAssumptions())
+        val mtmVip = snapshot.customers.first {
+            it.contractType.contains("Month", true) && it.quadrant == ChurnQuadrant.HIGH_CLV_HIGH_RISK
+        }
+
+        val res = ChurnClvEngine.simulateWhatIf(
+            customer = mtmVip,
+            intervention = WhatIfIntervention(
+                contractOverride = ContractCounterfactual.TWO_YEAR,
+                enableAutoPay = true,
+                addOnlineSecurity = true,
+                addTechSupport = true,
+                applyRetentionDiscount = true,
+                discountRate = 0.15,
+            ),
+            clvMedianCutoff = snapshot.clvMedianCutoff,
+            riskMedianCutoff = snapshot.churnProbMedianCutoff,
+            trainedModel = model,
+        )
+        assertTrue(res.newChurnProb < res.baselineChurnProb)
+        assertTrue(res.simulatedShapDrivers.isNotEmpty())
+        assertTrue(res.simulatedShapDrivers.any { it.feature == "retention_offer" })
+    }
+
+    @Test
+    fun interactiveCsvMapper_remapsArbitraryCrmColumnHeaders() {
+        val crmCsv = """
+            acct_no,months_paid,mrr_usd,billing_plan,pay_type,left_flag
+            CRM-101,4,110.0,Month-to-month,Electronic check,1
+            CRM-102,42,75.0,Two year,Bank transfer,0
+        """.trimIndent()
+
+        val preview = ChurnClvEngine.previewCsv("CRM_Export", crmCsv)
+        assertEquals(2, preview.totalRowEstimate)
+        assertEquals(6, preview.headers.size)
+
+        val customMapping = CsvColumnMapping(
+            idColumn = "acct_no",
+            tenureColumn = "months_paid",
+            monthlySpendColumn = "mrr_usd",
+            contractColumn = "billing_plan",
+            paymentColumn = "pay_type",
+            churnColumn = "left_flag",
+        )
+        val cohort = ChurnClvEngine.loadCustomCsvCohort(
+            datasetName = preview.fileName,
+            csvStream = ByteArrayInputStream(crmCsv.toByteArray()),
+            trainedModel = null,
+            columnMapping = customMapping,
+        )
+        assertEquals(2, cohort.records.size)
+        val r1 = cohort.records.first { it.id == "CRM-101" }
+        assertEquals(4, r1.tenureMonths)
+        assertEquals(110.0, r1.monthlySpend, 1e-4)
+        assertTrue(r1.actualChurned)
     }
 
     @Test
@@ -83,7 +192,7 @@ class ChurnClvEngineTest {
             cohort,
             BusinessAssumptions(targetFraction = 0.50, targetSegmentScope = TargetSegmentScope.VIP_AT_RISK_ONLY),
         )
-        val vipCount = allSnap.quadrantSummaries.first { it.quadrant == com.example.mbaanalysis.model.ChurnQuadrant.HIGH_CLV_HIGH_RISK }.count
+        val vipCount = allSnap.quadrantSummaries.first { it.quadrant == ChurnQuadrant.HIGH_CLV_HIGH_RISK }.count
         assertEquals(vipCount.coerceAtMost(200), vipOnlySnap.currentTargetMetrics.accounts)
         assertTrue(vipOnlySnap.currentTargetMetrics.accounts < allSnap.currentTargetMetrics.accounts)
         val vipClvPerAcct = vipOnlySnap.currentTargetMetrics.totalClv12m / vipOnlySnap.currentTargetMetrics.accounts
@@ -173,5 +282,26 @@ class ChurnClvEngineTest {
             riskMedianCutoff = 0.30,
         )
         assertTrue(highRisk.calibratedChurnProb > lowRisk.calibratedChurnProb)
+    }
+
+    @Test
+    fun copilotAndOutreachDrafter_produceGroundedOfflineAnswersAndScripts() = runBlocking {
+        val cohort = ChurnClvEngine.generateKkboxCohort(count = 120, seed = 42)
+        val snapshot = ChurnClvEngine.buildSnapshot(cohort, BusinessAssumptions())
+        val copilot = ExecutiveCopilotEngine()
+        val (answer, engineTag) = copilot.askDashboardQuestion("What is the optimal ROI depth?", snapshot, emptyList())
+        assertTrue(answer.contains("ROI", ignoreCase = true))
+        assertTrue(engineTag.isNotBlank())
+
+        val emailDraft = copilot.draftRetentionOutreach(
+            customer = snapshot.customers.first(),
+            channel = OutreachChannel.EMAIL,
+            discountRate = 0.15,
+            currencySymbol = "$",
+            preferNano = false,
+        )
+        assertTrue(emailDraft.body.contains(snapshot.customers.first().id))
+        assertTrue(emailDraft.subject.contains("15%"))
+        copilot.close()
     }
 }

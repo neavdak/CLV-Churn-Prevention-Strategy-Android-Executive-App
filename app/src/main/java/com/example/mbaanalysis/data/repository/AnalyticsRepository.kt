@@ -8,18 +8,28 @@ import com.example.mbaanalysis.data.local.AnalysisRunEntity
 import com.example.mbaanalysis.data.local.AnalyticsDao
 import com.example.mbaanalysis.data.local.CampaignActionEntity
 import com.example.mbaanalysis.data.local.ImportedDatasetEntity
+import com.example.mbaanalysis.data.preferences.CachedExecutiveKpis
 import com.example.mbaanalysis.data.preferences.UserPreferencesRepository
 import com.example.mbaanalysis.data.preferences.UserSettings
+import com.example.mbaanalysis.data.remote.BackendScoringClient
 import com.example.mbaanalysis.engine.ChurnClvEngine
+import com.example.mbaanalysis.engine.Formatters
+import com.example.mbaanalysis.engine.LiteRtChurnScorer
+import com.example.mbaanalysis.engine.LiteRtInitReport
 import com.example.mbaanalysis.engine.ScoredCohort
 import com.example.mbaanalysis.engine.TrainedModelScorer
 import com.example.mbaanalysis.model.AnalyticsSnapshot
 import com.example.mbaanalysis.model.CampaignStatus
 import com.example.mbaanalysis.model.CampaignSummary
+import com.example.mbaanalysis.model.ChurnQuadrant
+import com.example.mbaanalysis.model.CsvColumnMapping
+import com.example.mbaanalysis.model.CsvPreviewData
 import com.example.mbaanalysis.model.CustomerRecord
 import com.example.mbaanalysis.model.DatasetType
 import com.example.mbaanalysis.model.SavedRunSummary
 import com.example.mbaanalysis.model.ThemeMode
+import com.example.mbaanalysis.widget.ExecutiveKpiWidget
+import com.example.mbaanalysis.worker.RetentionAlertScheduler
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -36,16 +46,19 @@ class AnalyticsRepository @Inject constructor(
     private val dao: AnalyticsDao,
     private val prefs: UserPreferencesRepository,
     private val exportManager: ExportManager,
+    private val backendClient: BackendScoringClient,
 ) {
     private val cohortCache = ConcurrentHashMap<DatasetType, ScoredCohort>()
 
-    private val trainedModel: TrainedModelScorer? by lazy {
+    val trainedModel: TrainedModelScorer? by lazy {
         runCatching {
             context.assets.open("telco_trained_model.json").use { stream ->
                 TrainedModelScorer.fromJsonStream(stream)
             }
         }.getOrNull()
     }
+
+    private val liteRtScorer by lazy { LiteRtChurnScorer(context) }
 
     val userSettings: Flow<UserSettings> = prefs.settingsFlow
 
@@ -71,6 +84,15 @@ class AnalyticsRepository @Inject constructor(
                 row.customerId to (CampaignStatus.entries.firstOrNull { it.name == row.status } ?: CampaignStatus.UNCONTACTED)
             }
         }
+    }
+
+    suspend fun initializeLiteRt(): LiteRtInitReport {
+        val refInput = trainedModel?.mlpFallback?.referenceInput
+        return liteRtScorer.initialize(refInput)
+    }
+
+    fun releaseLiteRt() {
+        liteRtScorer.release()
     }
 
     suspend fun getCohort(dataset: DatasetType): ScoredCohort {
@@ -106,26 +128,101 @@ class AnalyticsRepository @Inject constructor(
         cohortCache[DatasetType.CUSTOM_CSV]?.datasetLabel ?: dao.getLatestImportedDataset()?.name
     }
 
-    suspend fun importCsvFromUri(uri: Uri): ScoredCohort = withContext(Dispatchers.IO) {
+    suspend fun previewCsvFromUri(uri: Uri): CsvPreviewData = withContext(Dispatchers.IO) {
         val displayName = resolveDisplayName(uri) ?: "Imported CSV"
         val csvText = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
             ?: throw IllegalArgumentException("Could not open selected CSV file.")
-        val cohort = ByteArrayInputStream(csvText.toByteArray(Charsets.UTF_8)).use { stream ->
-            ChurnClvEngine.loadCustomCsvCohort(displayName, stream, trainedModel)
+        ChurnClvEngine.previewCsv(displayName, csvText)
+    }
+
+    suspend fun importCsvWithMapping(
+        preview: CsvPreviewData,
+        mapping: CsvColumnMapping,
+    ): ScoredCohort = withContext(Dispatchers.IO) {
+        val cohort = ByteArrayInputStream(preview.rawCsvText.toByteArray(Charsets.UTF_8)).use { stream ->
+            ChurnClvEngine.loadCustomCsvCohort(preview.fileName, stream, trainedModel, mapping)
         }
-        // Persist in Room if reasonably sized (<= 2.5 MB)
-        if (csvText.length <= 2_500_000) {
+        if (preview.rawCsvText.length <= 2_500_000) {
             dao.saveImportedDataset(
                 ImportedDatasetEntity(
                     id = 1,
-                    name = displayName,
-                    csvContent = csvText,
+                    name = preview.fileName,
+                    csvContent = preview.rawCsvText,
                     rowCount = cohort.records.size,
                 )
             )
         }
         cohortCache[DatasetType.CUSTOM_CSV] = cohort
         cohort
+    }
+
+    suspend fun checkBackendHealth(baseUrl: String): Result<String> {
+        prefs.setBackendApiUrl(baseUrl)
+        return backendClient.checkHealth(baseUrl)
+    }
+
+    suspend fun syncCohortWithBackend(
+        baseUrl: String,
+        cohort: ScoredCohort,
+    ): Result<Pair<ScoredCohort, Int>> {
+        prefs.setBackendApiUrl(baseUrl)
+        val res = backendClient.fetchRemoteScores(baseUrl, cohort.records)
+        return res.map { overlay ->
+            if (overlay.overrides.isEmpty()) {
+                cohort to 0
+            } else {
+                val updatedRecords = cohort.records.map { c ->
+                    val ov = overlay.overrides[c.id]
+                    if (ov != null) {
+                        val prob = ov.first
+                        val clv = ov.second ?: c.predictedClv12m
+                        c.copy(
+                            rawChurnProb = prob,
+                            calibratedChurnProb = prob,
+                            predictedClv12m = clv,
+                            expectedRevenueAtRisk = prob * clv,
+                        )
+                    } else c
+                }
+                val updatedCohort = cohort.copy(
+                    records = updatedRecords,
+                    modelMetadata = cohort.modelMetadata.copy(
+                        sourceLabel = "Synced via ${overlay.modelName} (${overlay.overrides.size} remote scores)",
+                    ),
+                )
+                cohortCache[cohort.dataset] = updatedCohort
+                updatedCohort to overlay.overrides.size
+            }
+        }
+    }
+
+    suspend fun syncWidgetAndKpiCache(
+        snapshot: AnalyticsSnapshot,
+        campaignSummary: CampaignSummary,
+        statuses: Map<String, CampaignStatus>,
+    ) {
+        val sym = snapshot.assumptions.currencySymbol
+        val vipSummary = snapshot.quadrantSummaries.firstOrNull { it.quadrant == ChurnQuadrant.HIGH_CLV_HIGH_RISK }
+        val topUncontactedVip = snapshot.customers.firstOrNull { c ->
+            c.quadrant == ChurnQuadrant.HIGH_CLV_HIGH_RISK &&
+                (statuses[c.id] ?: CampaignStatus.UNCONTACTED) == CampaignStatus.UNCONTACTED
+        } ?: snapshot.customers.firstOrNull()
+
+        val saveRateLabel = campaignSummary.observedSaveRate?.let { Formatters.formatPercent(it) }
+            ?: "Pred ${Formatters.roundPercentInt(snapshot.assumptions.expectedRetentionLift)}%"
+
+        val draft = CachedExecutiveKpis(
+            datasetLabel = snapshot.datasetLabel,
+            revenueAtRiskFormatted = Formatters.formatCurrency(snapshot.totalPortfolioRevenueAtRisk, sym, compact = true),
+            netSavedFormatted = Formatters.formatCurrency(snapshot.currentTargetMetrics.netRevenueSaved, sym, compact = true),
+            vipAtRiskCount = vipSummary?.count ?: 0,
+            saveRateLabel = saveRateLabel,
+            topVipCustomerId = topUncontactedVip?.id.orEmpty(),
+            topVipRiskFormatted = topUncontactedVip?.let { Formatters.formatPercent(it.calibratedChurnProb) }.orEmpty(),
+            topVipAtRiskFormatted = topUncontactedVip?.let { Formatters.formatCurrency(it.expectedRevenueAtRisk, sym) }.orEmpty(),
+        )
+        val rev = prefs.saveCachedKpis(draft)
+        runCatching { ExecutiveKpiWidget.pushUpdate(context, draft.copy(revision = rev)) }
     }
 
     suspend fun updateCampaignStatus(datasetKey: String, customerId: String, status: CampaignStatus) {
@@ -179,6 +276,19 @@ class AnalyticsRepository @Inject constructor(
     suspend fun setThemeMode(mode: ThemeMode) = prefs.setThemeMode(mode)
     suspend fun setDynamicColor(enabled: Boolean) = prefs.setDynamicColor(enabled)
     suspend fun setOnboardingCompleted(completed: Boolean) = prefs.setOnboardingCompleted(completed)
+    suspend fun setAlertsEnabled(enabled: Boolean) {
+        prefs.setAlertsEnabled(enabled)
+        if (enabled) {
+            RetentionAlertScheduler.scheduleDailyDigest(context)
+        } else {
+            RetentionAlertScheduler.cancelDailyDigest(context)
+        }
+    }
+
+    fun triggerImmediateAlertDigest() {
+        RetentionAlertScheduler.triggerImmediateDigest(context)
+    }
+
     suspend fun persistAssumptions(targetFraction: Double, discountRate: Double, retentionLift: Double) =
         prefs.saveAssumptions(targetFraction, discountRate, retentionLift)
 

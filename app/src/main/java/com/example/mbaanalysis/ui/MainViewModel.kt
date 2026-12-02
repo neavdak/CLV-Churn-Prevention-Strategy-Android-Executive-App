@@ -5,16 +5,24 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.mbaanalysis.data.repository.AnalyticsRepository
 import com.example.mbaanalysis.engine.ChurnClvEngine
+import com.example.mbaanalysis.engine.ExecutiveCopilotEngine
 import com.example.mbaanalysis.engine.Formatters
 import com.example.mbaanalysis.engine.ScoredCohort
 import com.example.mbaanalysis.model.AnalyticsSnapshot
+import com.example.mbaanalysis.model.ApiSyncStatus
 import com.example.mbaanalysis.model.BusinessAssumptions
 import com.example.mbaanalysis.model.CampaignStatus
 import com.example.mbaanalysis.model.CampaignSummary
 import com.example.mbaanalysis.model.ChurnQuadrant
+import com.example.mbaanalysis.model.CopilotMessage
+import com.example.mbaanalysis.model.CsvColumnMapping
+import com.example.mbaanalysis.model.CsvPreviewData
 import com.example.mbaanalysis.model.CustomScenarioInput
 import com.example.mbaanalysis.model.CustomerRecord
 import com.example.mbaanalysis.model.DatasetType
+import com.example.mbaanalysis.model.LiteRtRuntimeStatus
+import com.example.mbaanalysis.model.OutreachChannel
+import com.example.mbaanalysis.model.OutreachDraft
 import com.example.mbaanalysis.model.SavedRunSummary
 import com.example.mbaanalysis.model.TargetSortOption
 import com.example.mbaanalysis.model.ThemeMode
@@ -39,6 +47,7 @@ data class MainUiState(
     val selectedDataset: DatasetType = DatasetType.TELCO,
     val hasImportedCustomCsv: Boolean = false,
     val importedDatasetName: String? = null,
+    val pendingCsvPreview: CsvPreviewData? = null,
     val assumptions: BusinessAssumptions = BusinessAssumptions(),
     val snapshot: AnalyticsSnapshot? = null,
     val selectedMatrixQuadrant: ChurnQuadrant? = null,
@@ -53,17 +62,28 @@ data class MainUiState(
     // Campaign tracker
     val campaignStatuses: Map<String, CampaignStatus> = emptyMap(),
     val campaignSummary: CampaignSummary = CampaignSummary(),
-    // Customer 360 + What-If sheet / detail pane
+    // Customer 360 + Counterfactual What-If + Outreach Drafter
     val inspectedCustomer: CustomerRecord? = null,
     val whatIfIntervention: WhatIfIntervention = WhatIfIntervention(),
     val whatIfResult: WhatIfResult? = null,
+    val outreachDraft: OutreachDraft? = null,
+    val isDraftingOutreach: Boolean = false,
+    // AI Executive Copilot (Gemini Nano + Offline Engine)
+    val copilotMessages: List<CopilotMessage> = emptyList(),
+    val isCopilotThinking: Boolean = false,
+    val geminiNanoAvailable: Boolean = false,
+    // On-device LiteRT Runtime status
+    val liteRtStatus: LiteRtRuntimeStatus = LiteRtRuntimeStatus(isInitializing = true),
+    // FastAPI / DGX Live Backend Sync
+    val apiSyncStatus: ApiSyncStatus = ApiSyncStatus(),
     // Lab tab
     val customScenario: CustomScenarioInput = CustomScenarioInput(),
     val customScoredCustomer: CustomerRecord? = null,
-    // Settings, Onboarding & Saved Runs
+    // Settings, Onboarding, Alerts & Saved Runs
     val settingsLoaded: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
+    val alertsEnabled: Boolean = false,
     val onboardingCompleted: Boolean = true,
     val savedRuns: List<SavedRunSummary> = emptyList(),
 )
@@ -76,12 +96,44 @@ class MainViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
+    private val copilotEngine = ExecutiveCopilotEngine()
     private var activeCohort: ScoredCohort? = null
     private var campaignObserverJob: Job? = null
 
     init {
         observeSettingsAndRuns()
         initializeStartup()
+        initializeOnDeviceAiEngines()
+    }
+
+    private fun initializeOnDeviceAiEngines() {
+        // 1. Initialize LiteRT CompiledModel (GPU -> CPU fallback) on its single-thread executor
+        viewModelScope.launch {
+            val report = repository.initializeLiteRt()
+            _uiState.update {
+                it.copy(
+                    liteRtStatus = LiteRtRuntimeStatus(
+                        isReady = report.ready,
+                        isInitializing = false,
+                        acceleratorLabel = report.accelerator,
+                        avgLatencyMs = report.avgLatencyMs,
+                        verifiedSampleProb = report.verifiedSampleProb,
+                        errorNote = report.error,
+                    )
+                )
+            }
+        }
+        // 2. Probe ML Kit GenAI Prompt API (Gemini Nano via AICore) availability
+        viewModelScope.launch {
+            val nanoReady = copilotEngine.isGeminiNanoAvailable()
+            _uiState.update { it.copy(geminiNanoAvailable = nanoReady) }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        copilotEngine.close()
+        repository.releaseLiteRt()
     }
 
     private fun observeSettingsAndRuns() {
@@ -92,7 +144,9 @@ class MainViewModel @Inject constructor(
                         settingsLoaded = true,
                         themeMode = settings.themeMode,
                         dynamicColor = settings.dynamicColor,
+                        alertsEnabled = settings.alertsEnabled,
                         onboardingCompleted = settings.onboardingCompleted,
+                        apiSyncStatus = it.apiSyncStatus.copy(endpointUrl = settings.backendApiUrl),
                     )
                 }
             }
@@ -142,16 +196,42 @@ class MainViewModel @Inject constructor(
                 filterCampaignStatus = null,
                 inspectedCustomer = null,
                 whatIfResult = null,
+                outreachDraft = null,
             )
         }
         loadDataset(dataset)
     }
 
-    fun importCsvFile(uri: Uri) {
+    /**
+     * Step 1 of CSV Import: Parses headers & sample rows and opens the Interactive CSV Column Mapper.
+     */
+    fun openCsvMapperForUri(uri: Uri) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true, errorMessage = null) }
+            runCatching {
+                repository.previewCsvFromUri(uri)
+            }.onSuccess { preview ->
+                _uiState.update { it.copy(pendingCsvPreview = preview) }
+            }.onFailure { t ->
+                _uiState.update {
+                    it.copy(snackbarMessage = "Could not preview CSV: ${t.message ?: "Invalid file"}")
+                }
+            }
+        }
+    }
+
+    fun dismissCsvMapper() {
+        _uiState.update { it.copy(pendingCsvPreview = null) }
+    }
+
+    /**
+     * Step 2 of CSV Import: Scores the dataset using the user's confirmed column mapping.
+     */
+    fun confirmMappedCsvImport(mapping: CsvColumnMapping) {
+        val preview = _uiState.value.pendingCsvPreview ?: return
+        _uiState.update { it.copy(pendingCsvPreview = null, isLoading = true, errorMessage = null) }
+        viewModelScope.launch {
             try {
-                val cohort = repository.importCsvFromUri(uri)
+                val cohort = repository.importCsvWithMapping(preview, mapping)
                 activeCohort = cohort
                 val assumptions = _uiState.value.assumptions.copy(
                     currencySymbol = "$",
@@ -192,11 +272,13 @@ class MainViewModel @Inject constructor(
                         filteredTargets = filtered,
                         inspectedCustomer = null,
                         whatIfResult = null,
+                        outreachDraft = null,
                         customScoredCustomer = customScored,
                         snackbarMessage = "Imported ${Formatters.formatCount(snapshot.totalAccounts)} accounts from ${cohort.datasetLabel}",
                     )
                 }
                 observeCampaignForDataset(DatasetType.CUSTOM_CSV.name)
+                syncWidgetCache(snapshot, CampaignSummary(predictedLift = assumptions.expectedRetentionLift), emptyMap())
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
@@ -225,8 +307,11 @@ class MainViewModel @Inject constructor(
                     snapshot.clvMedianCutoff,
                     snapshot.churnProbMedianCutoff,
                 )
+                var latestSummary = CampaignSummary(predictedLift = assumptions.expectedRetentionLift)
+                var latestStatuses = emptyMap<String, CampaignStatus>()
                 _uiState.update { state ->
-                    val summary = ChurnClvEngine.computeCampaignSummary(
+                    latestStatuses = state.campaignStatuses
+                    latestSummary = ChurnClvEngine.computeCampaignSummary(
                         snapshot.customers,
                         state.campaignStatuses,
                         assumptions.expectedRetentionLift,
@@ -244,11 +329,12 @@ class MainViewModel @Inject constructor(
                     state.copy(
                         isLoading = false,
                         snapshot = snapshot,
-                        campaignSummary = summary,
+                        campaignSummary = latestSummary,
                         filteredTargets = filtered,
                         customScoredCustomer = customScored,
                     )
                 }
+                syncWidgetCache(snapshot, latestSummary, latestStatuses)
             } catch (t: Throwable) {
                 _uiState.update {
                     it.copy(
@@ -260,10 +346,22 @@ class MainViewModel @Inject constructor(
         }
     }
 
+    private fun syncWidgetCache(
+        snapshot: AnalyticsSnapshot,
+        summary: CampaignSummary,
+        statuses: Map<String, CampaignStatus>,
+    ) {
+        viewModelScope.launch {
+            repository.syncWidgetAndKpiCache(snapshot, summary, statuses)
+        }
+    }
+
     private fun observeCampaignForDataset(datasetKey: String) {
         campaignObserverJob?.cancel()
         campaignObserverJob = viewModelScope.launch {
             repository.observeCampaignStatuses(datasetKey).collect { statuses ->
+                var snapToSync: AnalyticsSnapshot? = null
+                var summaryToSync: CampaignSummary? = null
                 _uiState.update { state ->
                     val snap = state.snapshot
                     val summary = if (snap != null) {
@@ -275,6 +373,8 @@ class MainViewModel @Inject constructor(
                     } else {
                         CampaignSummary(predictedLift = state.assumptions.expectedRetentionLift)
                     }
+                    snapToSync = snap
+                    summaryToSync = summary
                     val filtered = if (snap != null) {
                         applyTargetFilters(
                             snapshot = snap,
@@ -295,6 +395,11 @@ class MainViewModel @Inject constructor(
                         filteredTargets = filtered,
                     )
                 }
+                val s = snapToSync
+                val sum = summaryToSync
+                if (s != null && sum != null) {
+                    syncWidgetCache(s, sum, statuses)
+                }
             }
         }
     }
@@ -310,8 +415,11 @@ class MainViewModel @Inject constructor(
             snapshot.clvMedianCutoff,
             snapshot.churnProbMedianCutoff,
         )
+        var latestSummary = CampaignSummary(predictedLift = newAssumptions.expectedRetentionLift)
+        var latestStatuses = emptyMap<String, CampaignStatus>()
         _uiState.update { state ->
-            val summary = ChurnClvEngine.computeCampaignSummary(
+            latestStatuses = state.campaignStatuses
+            latestSummary = ChurnClvEngine.computeCampaignSummary(
                 snapshot.customers,
                 state.campaignStatuses,
                 newAssumptions.expectedRetentionLift,
@@ -329,7 +437,7 @@ class MainViewModel @Inject constructor(
             state.copy(
                 assumptions = newAssumptions,
                 snapshot = snapshot,
-                campaignSummary = summary,
+                campaignSummary = latestSummary,
                 filteredTargets = filtered,
                 customScoredCustomer = customScored,
             )
@@ -340,6 +448,7 @@ class MainViewModel @Inject constructor(
                 newAssumptions.retentionDiscountRate,
                 newAssumptions.expectedRetentionLift,
             )
+            repository.syncWidgetAndKpiCache(snapshot, latestSummary, latestStatuses)
         }
     }
 
@@ -364,6 +473,47 @@ class MainViewModel @Inject constructor(
         _uiState.update { state ->
             state.copy(
                 selectedMatrixQuadrant = if (state.selectedMatrixQuadrant == quadrant) null else quadrant,
+            )
+        }
+    }
+
+    fun applyDeepLinkToVipQueue(customerId: String? = null) {
+        _uiState.update { state ->
+            val snap = state.snapshot ?: return@update state
+            val filtered = applyTargetFilters(
+                snap,
+                state.campaignStatuses,
+                query = "",
+                quadrant = ChurnQuadrant.HIGH_CLV_HIGH_RISK,
+                contract = null,
+                campaignStatus = null,
+                topSliceOnly = false,
+                sort = TargetSortOption.REVENUE_AT_RISK,
+            )
+            val targetCustomer = customerId?.takeIf { it.isNotBlank() }?.let { id ->
+                snap.customers.firstOrNull { it.id == id }
+            }
+            val nextWhatIf = targetCustomer?.let { c ->
+                val defaultInt = WhatIfIntervention(discountRate = state.assumptions.retentionDiscountRate)
+                defaultInt to ChurnClvEngine.simulateWhatIf(
+                    customer = c,
+                    intervention = defaultInt,
+                    clvMedianCutoff = snap.clvMedianCutoff,
+                    riskMedianCutoff = snap.churnProbMedianCutoff,
+                    trainedModel = repository.trainedModel,
+                )
+            }
+            state.copy(
+                searchQuery = "",
+                filterQuadrant = ChurnQuadrant.HIGH_CLV_HIGH_RISK,
+                filterContract = null,
+                filterCampaignStatus = null,
+                topTargetSliceOnly = false,
+                sortOption = TargetSortOption.REVENUE_AT_RISK,
+                filteredTargets = filtered,
+                inspectedCustomer = targetCustomer ?: state.inspectedCustomer,
+                whatIfIntervention = nextWhatIf?.first ?: state.whatIfIntervention,
+                whatIfResult = nextWhatIf?.second ?: state.whatIfResult,
             )
         }
     }
@@ -457,7 +607,7 @@ class MainViewModel @Inject constructor(
         val snap = _uiState.value.snapshot ?: return
         viewModelScope.launch {
             repository.saveAnalysisRun(snap)
-            _uiState.update { it.copy(snackbarMessage = "Scenario saved to Room history") }
+            _uiState.update { it.copy(snackbarMessage = "Scenario saved to Room history (compare in Settings)") }
         }
     }
 
@@ -477,18 +627,20 @@ class MainViewModel @Inject constructor(
             intervention = defaultIntervention,
             clvMedianCutoff = snap.clvMedianCutoff,
             riskMedianCutoff = snap.churnProbMedianCutoff,
+            trainedModel = repository.trainedModel,
         )
         _uiState.update {
             it.copy(
                 inspectedCustomer = customer,
                 whatIfIntervention = defaultIntervention,
                 whatIfResult = result,
+                outreachDraft = null,
             )
         }
     }
 
     fun dismissCustomerInspector() {
-        _uiState.update { it.copy(inspectedCustomer = null, whatIfResult = null) }
+        _uiState.update { it.copy(inspectedCustomer = null, whatIfResult = null, outreachDraft = null) }
     }
 
     fun updateWhatIfIntervention(transform: (WhatIfIntervention) -> WhatIfIntervention) {
@@ -501,8 +653,44 @@ class MainViewModel @Inject constructor(
             intervention = updated,
             clvMedianCutoff = snap.clvMedianCutoff,
             riskMedianCutoff = snap.churnProbMedianCutoff,
+            trainedModel = repository.trainedModel,
         )
         _uiState.update { it.copy(whatIfIntervention = updated, whatIfResult = result) }
+    }
+
+    fun generateOutreachDraft(channel: OutreachChannel) {
+        val state = _uiState.value
+        val customer = state.inspectedCustomer ?: return
+        _uiState.update { it.copy(isDraftingOutreach = true) }
+        viewModelScope.launch {
+            val draft = copilotEngine.draftRetentionOutreach(
+                customer = customer,
+                channel = channel,
+                discountRate = state.whatIfIntervention.discountRate,
+                currencySymbol = state.assumptions.currencySymbol,
+            )
+            _uiState.update { it.copy(isDraftingOutreach = false, outreachDraft = draft) }
+        }
+    }
+
+    fun askCopilot(question: String) {
+        val snap = _uiState.value.snapshot ?: return
+        val runs = _uiState.value.savedRuns
+        _uiState.update {
+            it.copy(
+                copilotMessages = it.copilotMessages + CopilotMessage(isUser = true, text = question),
+                isCopilotThinking = true,
+            )
+        }
+        viewModelScope.launch {
+            val (reply, engineTag) = copilotEngine.askDashboardQuestion(question, snap, runs)
+            _uiState.update {
+                it.copy(
+                    copilotMessages = it.copilotMessages + CopilotMessage(isUser = false, text = reply, engineTag = engineTag),
+                    isCopilotThinking = false,
+                )
+            }
+        }
     }
 
     fun updateCustomScenario(transform: (CustomScenarioInput) -> CustomScenarioInput) {
@@ -518,12 +706,129 @@ class MainViewModel @Inject constructor(
         _uiState.update { it.copy(customScenario = updated, customScoredCustomer = scored) }
     }
 
+    fun testBackendConnection(url: String) {
+        _uiState.update {
+            it.copy(
+                apiSyncStatus = it.apiSyncStatus.copy(
+                    endpointUrl = url,
+                    isChecking = true,
+                    statusMessage = "Testing $url/health…",
+                )
+            )
+        }
+        viewModelScope.launch {
+            repository.checkBackendHealth(url)
+                .onSuccess { msg ->
+                    _uiState.update {
+                        it.copy(
+                            apiSyncStatus = it.apiSyncStatus.copy(
+                                isConnected = true,
+                                isChecking = false,
+                                statusMessage = msg,
+                            ),
+                            snackbarMessage = msg,
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    val fallbackMsg = "Offline (${err.message ?: "Unreachable"}) — On-Device Scoring Active"
+                    _uiState.update {
+                        it.copy(
+                            apiSyncStatus = it.apiSyncStatus.copy(
+                                isConnected = false,
+                                isChecking = false,
+                                statusMessage = fallbackMsg,
+                            ),
+                            snackbarMessage = "Backend unreachable — staying on local LiteRT/L2 scoring",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun syncScoresFromBackend(url: String) {
+        val cohort = activeCohort ?: return
+        _uiState.update {
+            it.copy(
+                apiSyncStatus = it.apiSyncStatus.copy(
+                    endpointUrl = url,
+                    isChecking = true,
+                    statusMessage = "Syncing predictions from $url/score…",
+                )
+            )
+        }
+        viewModelScope.launch {
+            repository.syncCohortWithBackend(url, cohort)
+                .onSuccess { (updatedCohort, syncedCount) ->
+                    activeCohort = updatedCohort
+                    val snapshot = withContext(Dispatchers.Default) {
+                        ChurnClvEngine.buildSnapshot(updatedCohort, _uiState.value.assumptions)
+                    }
+                    _uiState.update { state ->
+                        val filtered = applyTargetFilters(
+                            snapshot,
+                            state.campaignStatuses,
+                            state.searchQuery,
+                            state.filterQuadrant,
+                            state.filterContract,
+                            state.filterCampaignStatus,
+                            state.topTargetSliceOnly,
+                            state.sortOption,
+                        )
+                        state.copy(
+                            snapshot = snapshot,
+                            filteredTargets = filtered,
+                            apiSyncStatus = state.apiSyncStatus.copy(
+                                isConnected = true,
+                                isChecking = false,
+                                lastSyncedCount = syncedCount,
+                                statusMessage = "Synced $syncedCount live scores from FastAPI/DGX",
+                            ),
+                            snackbarMessage = "Synced $syncedCount accounts from live backend",
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            apiSyncStatus = it.apiSyncStatus.copy(
+                                isConnected = false,
+                                isChecking = false,
+                                statusMessage = "Sync failed (${err.message ?: "Offline"}) — On-Device Active",
+                            ),
+                            snackbarMessage = "Remote sync failed — using on-device scores",
+                        )
+                    }
+                }
+        }
+    }
+
     fun setThemeMode(mode: ThemeMode) {
         viewModelScope.launch { repository.setThemeMode(mode) }
     }
 
     fun setDynamicColor(enabled: Boolean) {
         viewModelScope.launch { repository.setDynamicColor(enabled) }
+    }
+
+    fun setAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            repository.setAlertsEnabled(enabled)
+            _uiState.update {
+                it.copy(
+                    snackbarMessage = if (enabled) {
+                        "Daily VIP Retention Alerts scheduled via WorkManager"
+                    } else {
+                        "Scheduled Retention Alerts paused"
+                    }
+                )
+            }
+        }
+    }
+
+    fun triggerImmediateTestAlert() {
+        repository.triggerImmediateAlertDigest()
+        _uiState.update { it.copy(snackbarMessage = "Retention Alert digest queued via WorkManager") }
     }
 
     fun completeOnboarding() {
@@ -582,7 +887,7 @@ class MainViewModel @Inject constructor(
             appendLine("=== CLV & CHURN PREVENTION EXECUTIVE BRIEF ===")
             appendLine("Dataset: ${snap.datasetLabel} (${Formatters.formatCount(snap.totalAccounts)} accounts)")
             appendLine("Model: ${snap.modelMetadata.sourceLabel}")
-            appendLine("Metrics: ROC-AUC ${Formatters.formatDecimal(snap.ablationHybrid.rocAuc, 4)} | PR-AUC ${Formatters.formatDecimal(snap.ablationHybrid.prAuc, 4)}")
+            appendLine("Metrics: ROC-AUC ${Formatters.formatDecimal(snap.ablationHybrid.rocAuc, 4)} | PR-AUC ${Formatters.formatDecimal(snap.ablationHybrid.prAuc, 4)} | Lift@10% ${Formatters.formatDecimal(snap.liftAtTop10, 2)}x")
             appendLine()
             appendLine("--- PORTFOLIO EXPOSURE ---")
             appendLine("Total 12-Month CLV: ${Formatters.formatCurrency(snap.totalPortfolioClv12m, sym, compact = true)}")
